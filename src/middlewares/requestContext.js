@@ -2,7 +2,8 @@ const { randomUUID } = require('crypto');
 const Logger = require('../utils/logger');
 
 const requestContext = (req, res, next) => {
-  const correlationId = req.header('x-correlation-id') || randomUUID();
+  const incomingId = req.header('x-correlation-id');
+  const correlationId = incomingId && /^[A-Za-z0-9._:-]{1,128}$/.test(incomingId) ? incomingId : randomUUID();
   const requestStart = process.hrtime.bigint();
 
   req.context = {
@@ -11,6 +12,7 @@ const requestContext = (req, res, next) => {
   };
 
   res.setHeader('x-correlation-id', correlationId);
+  res.setHeader('x-api-version', '1');
 
   res.on('finish', () => {
     const elapsedNs = Number(process.hrtime.bigint() - requestStart);
@@ -19,7 +21,7 @@ const requestContext = (req, res, next) => {
     Logger.http('request.completed', {
       correlationId,
       method: req.method,
-      path: req.originalUrl,
+      path: req.path,
       statusCode: res.statusCode,
       durationMs,
       userId: req.user ? req.user._id : null,

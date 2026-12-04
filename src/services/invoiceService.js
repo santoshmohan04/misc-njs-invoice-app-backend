@@ -194,19 +194,93 @@ class InvoiceService {
    * @param {string} merchantId - Merchant ID
    * @returns {Promise<Object>} Invoices result
    */
-  static async getAll(merchantId) {
+  static async getAll(merchantId, filters) {
     try {
-      Logger.info('Get all invoices attempt', { merchantId });
-
-      const invoices = await invoiceRepository.findByMerchant(merchantId);
-
-      Logger.info('Invoices retrieved successfully', { merchantId, count: invoices.length });
-
-      return createSuccessResponse({ invoices }, 'Invoices retrieved successfully');
+      const result = await invoiceRepository.listForMerchant(merchantId, filters);
+      const invoices = result.documents.map((invoice) => ({
+        _id: invoice._id,
+        number: invoice.number,
+        status: invoice.status || 'draft',
+        issued: invoice.issued,
+        due: invoice.due,
+        customer: invoice.customer ? {
+          _id: invoice.customer._id,
+          name: invoice.customer.name,
+          company: invoice.customer.company || '',
+          email: invoice.customer.email,
+        } : null,
+        total: invoice.total?.toString(),
+        currency: invoice.currency || null,
+        currencyPrecision: invoice.currencyPrecision ?? null,
+        payment: invoice.payment ? { status: invoice.payment.status, amountDue: invoice.payment.amount_due, amountPaid: invoice.payment.amount_paid, currency: invoice.payment.currency } : null,
+        delivery: result.deliveries.get(String(invoice._id)) || null,
+        createdAt: invoice.createdAt,
+      }));
+      return createSuccessResponse({
+        invoices,
+        pagination: { limit: filters.limit, skip: filters.skip, total: result.total, hasMore: result.hasMore },
+      }, 'Invoices retrieved successfully');
 
     } catch (error) {
       Logger.error('Get all invoices failed', { error: error.message, merchantId });
       return createErrorResponse('Failed to retrieve invoices', 500);
+    }
+  }
+
+  static async getById(invoiceId, merchantId) {
+    try {
+      const invoice = await invoiceRepository.findDetailForMerchant(invoiceId, merchantId);
+      if (!invoice) return createErrorResponse('Invoice not found', 404, { code: 'INVOICE_NOT_FOUND' });
+      if (invoice.customer && String(invoice.customer.merchant) !== String(merchantId)) {
+        return createErrorResponse('Invoice not found', 404, { code: 'INVOICE_NOT_FOUND' });
+      }
+      if (invoice.items.some((line) => !line.item || String(line.item.merchant) !== String(merchantId))) {
+        return createErrorResponse('Invoice not found', 404, { code: 'INVOICE_NOT_FOUND' });
+      }
+      return createSuccessResponse({ invoice: invoice.toJSON() }, 'Invoice retrieved successfully');
+    } catch (error) {
+      Logger.error('Invoice detail lookup failed', { invoiceId, merchantId, error: error.message });
+      return createErrorResponse('Failed to retrieve invoice', 500);
+    }
+  }
+
+  static async transitionStatus(invoiceId, merchantId, actorId, targetStatus, reason = '') {
+    try {
+      const invoice = await invoiceRepository.findByIdAndMerchant(invoiceId, merchantId);
+      if (!invoice) return createErrorResponse('Invoice not found', 404, { code: 'INVOICE_NOT_FOUND' });
+      const activeDelivery = await invoiceRepository.findActiveDelivery(invoiceId, merchantId);
+      if (activeDelivery) {
+        return createErrorResponse('Invoice has an active or unresolved delivery attempt', 409, {
+          code: 'DELIVERY_ALREADY_ACTIVE', delivery: this.deliveryDto(activeDelivery),
+        });
+      }
+      const allowed = {
+        draft: ['void', 'archived'],
+        issued: ['void', 'archived'],
+        paid: ['archived'],
+        void: ['archived'],
+        archived: [],
+      };
+      if (!(allowed[invoice.status] || []).includes(targetStatus)) {
+        return createErrorResponse('Invoice status transition is not allowed', 409, {
+          code: 'INVALID_INVOICE_TRANSITION', currentStatus: invoice.status, requestedStatus: targetStatus,
+        });
+      }
+      const updated = await invoiceRepository.transitionStatus(
+        invoiceId, merchantId, invoice.status, targetStatus, actorId, reason
+      );
+      if (!updated) return createErrorResponse('Invoice status changed; reload and retry', 409, { code: 'INVOICE_STATUS_CONFLICT' });
+      await AuditService.logDurably({
+        actorId,
+        action: `invoice.${targetStatus}`,
+        entityType: 'invoice',
+        entityId: invoiceId,
+        metadata: { from: invoice.status, to: targetStatus, reason },
+      });
+      return createSuccessResponse({ invoice: updated.toJSON() }, 'Invoice status updated successfully');
+    } catch (error) {
+      Logger.error('Invoice status transition failed', { invoiceId, merchantId, error: error.message });
+      return createErrorResponse('Invoice status update failed', 500);
     }
   }
 
@@ -385,6 +459,9 @@ class InvoiceService {
       const merchantId = user._id;
       const invoice = await invoiceRepository.findForPdfGeneration(paymentId, merchantId);
       if (!invoice) return createErrorResponse('Payment not found', 404);
+      if (['void', 'archived'].includes(invoice.status)) {
+        return createErrorResponse('Voided or archived invoices cannot be sent', 409, { code: 'INVOICE_NOT_SENDABLE' });
+      }
 
       delivery = await invoiceRepository.findDeliveryByKey(merchantId, idempotencyKey);
       if (delivery) {
@@ -515,7 +592,7 @@ class InvoiceService {
         status: 'sent', providerMessageId: mailResult.messageId || null, acceptedAt: new Date(),
         lastErrorCode: null, lastErrorMessage: null,
       });
-      await invoiceRepository.markIssued(invoice._id, merchantId);
+      await invoiceRepository.markIssued(invoice._id, merchantId, merchantId);
       try {
         await AuditService.logDurably({
           actorId: merchantId,

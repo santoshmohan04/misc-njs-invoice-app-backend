@@ -8,17 +8,21 @@ const router = express.Router();
 
 // Services
 const AuthService = require('../services/authService');
+const AuthActionService = require('../services/authActionService');
 const config = require('../config/config');
 
 // Middlewares
 const { authenticate } = require('../middlewares/authenticate');
 const validate = require('../middlewares/validate');
-const { loginRateLimiter } = require('../middlewares/rateLimiter');
+const { loginRateLimiter, registrationRateLimiter, refreshRateLimiter, recoveryRateLimiter } = require('../middlewares/rateLimiter');
 const asyncHandler = require('../helpers/asyncHandler');
 const { extractRefreshToken } = require('../utils/authUtils');
 
 // Validation schemas
-const { registerSchema, loginSchema, editSchema } = require('../validations/userValidations');
+const {
+  registerSchema, loginSchema, editSchema,
+  emailActionRequestSchema, passwordResetSchema, emailVerificationSchema,
+} = require('../validations/userValidations');
 
 // Response helpers
 const { sendSuccess, sendError } = require('../helpers/responseHelper');
@@ -78,7 +82,7 @@ const { sendSuccess, sendError } = require('../helpers/responseHelper');
  *       500:
  *         $ref: '#/components/responses/ServerError'
  */
-router.post('/register', validate(registerSchema), asyncHandler(async (req, res) => {
+router.post('/register', registrationRateLimiter, validate(registerSchema), asyncHandler(async (req, res) => {
   const userData = {
     name: req.body.name,
     email: req.body.email,
@@ -92,7 +96,7 @@ router.post('/register', validate(registerSchema), asyncHandler(async (req, res)
   const result = await AuthService.register(userData, req);
 
   if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+    return sendError(res, result.message, result.statusCode, result.errors);
   }
 
   // Set tokens in headers for backward compatibility
@@ -179,7 +183,7 @@ router.post('/login', loginRateLimiter, validate(loginSchema), asyncHandler(asyn
   const result = await AuthService.login(req.body.email, req.body.password, req);
 
   if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+    return sendError(res, result.message, result.statusCode, result.errors);
   }
 
   // Set tokens in headers for backward compatibility
@@ -231,6 +235,10 @@ router.post('/login', loginRateLimiter, validate(loginSchema), asyncHandler(asyn
  *             schema:
  *               type: string
  *             description: New JWT access token
+ *           x-refresh-token:
+ *             schema:
+ *               type: string
+ *             description: Rotated JWT refresh token
  *         content:
  *           application/json:
  *             schema:
@@ -239,10 +247,7 @@ router.post('/login', loginRateLimiter, validate(loginSchema), asyncHandler(asyn
  *                 - type: object
  *                   properties:
  *                     data:
- *                       type: object
- *                       properties:
- *                         accessToken:
- *                           type: string
+ *                       $ref: '#/components/schemas/TokenPair'
  *       400:
  *         description: Refresh token missing
  *         content:
@@ -258,7 +263,7 @@ router.post('/login', loginRateLimiter, validate(loginSchema), asyncHandler(asyn
  *       500:
  *         $ref: '#/components/responses/ServerError'
  */
-router.post('/refresh', asyncHandler(async (req, res) => {
+router.post('/refresh', refreshRateLimiter, asyncHandler(async (req, res) => {
   const refreshToken = extractRefreshToken(req);
 
   if (!refreshToken) {
@@ -268,11 +273,12 @@ router.post('/refresh', asyncHandler(async (req, res) => {
   const result = await AuthService.refreshToken(refreshToken, req);
 
   if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+    return sendError(res, result.message, result.statusCode, result.errors);
   }
 
   // Set new access token in header
   res.header('x-auth', result.data.accessToken);
+  res.header('x-refresh-token', result.data.refreshToken);
   res.cookie('accessToken', result.data.accessToken, {
     httpOnly: true,
     secure: config.auth.cookies.secure,
@@ -280,8 +286,101 @@ router.post('/refresh', asyncHandler(async (req, res) => {
     domain: config.auth.cookies.domain,
     maxAge: config.jwt.accessExpirationMs,
   });
+  res.cookie('refreshToken', result.data.refreshToken, {
+    httpOnly: true,
+    secure: config.auth.cookies.secure,
+    sameSite: config.auth.cookies.sameSite,
+    domain: config.auth.cookies.domain,
+    maxAge: config.jwt.refreshExpirationMs,
+  });
 
   sendSuccess(res, result.data, result.message);
+}));
+
+/**
+ * @swagger
+ * /api/user/password-reset/request:
+ *   post:
+ *     tags: [Authentication]
+ *     summary: Request password reset instructions
+ *     description: Always returns a generic response to avoid account discovery.
+ *     security: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema: { $ref: '#/components/schemas/PasswordResetRequest' }
+ *     responses:
+ *       200: { description: Generic response whether or not the account exists }
+ */
+router.post('/password-reset/request', recoveryRateLimiter, validate(emailActionRequestSchema), asyncHandler(async (req, res) => {
+  const result = await AuthActionService.requestPasswordReset(req.body.email, req);
+  return result.success
+    ? sendSuccess(res, result.data, result.message)
+    : sendError(res, result.message, result.statusCode, result.errors);
+}));
+
+/**
+ * @swagger
+ * /api/user/password-reset/confirm:
+ *   post:
+ *     tags: [Authentication]
+ *     summary: Confirm password reset with a one-time token
+ *     security: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema: { $ref: '#/components/schemas/PasswordResetConfirm' }
+ *     responses:
+ *       200: { description: Password updated and sessions revoked }
+ *       400: { description: Invalid or expired token }
+ */
+router.post('/password-reset/confirm', recoveryRateLimiter, validate(passwordResetSchema), asyncHandler(async (req, res) => {
+  const result = await AuthActionService.confirmPasswordReset(req.body.token, req.body.password, req);
+  return result.success
+    ? sendSuccess(res, result.data, result.message)
+    : sendError(res, result.message, result.statusCode, result.errors);
+}));
+
+/**
+ * @swagger
+ * /api/user/email-verification/request:
+ *   post:
+ *     tags: [Authentication]
+ *     summary: Request an email verification link
+ *     security: [{ bearerAuth: [] }]
+ *     responses:
+ *       200: { description: Verification instructions sent }
+ */
+router.post('/email-verification/request', authenticate, recoveryRateLimiter, asyncHandler(async (req, res) => {
+  const result = await AuthActionService.requestEmailVerification(req.user._id, req);
+  return result.success
+    ? sendSuccess(res, result.data, result.message)
+    : sendError(res, result.message, result.statusCode, result.errors);
+}));
+
+/**
+ * @swagger
+ * /api/user/email-verification/confirm:
+ *   post:
+ *     tags: [Authentication]
+ *     summary: Confirm email address with a one-time token
+ *     security: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema: { $ref: '#/components/schemas/OneTimeTokenRequest' }
+ *     responses:
+ *       200: { description: Email address verified }
+ *       400: { description: Invalid or expired token }
+ */
+router.post('/email-verification/confirm', recoveryRateLimiter, validate(emailVerificationSchema), asyncHandler(async (req, res) => {
+  const result = await AuthActionService.confirmEmailVerification(req.body.token, req);
+  return result.success
+    ? sendSuccess(res, result.data, result.message)
+    : sendError(res, result.message, result.statusCode, result.errors);
 }));
 
 /**
@@ -335,7 +434,7 @@ router.post('/edit', authenticate, validate(editSchema), asyncHandler(async (req
   const result = await AuthService.updateProfile(req.user._id, updateData);
 
   if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+    return sendError(res, result.message, result.statusCode, result.errors);
   }
 
   sendSuccess(res, result.data, result.message);
@@ -367,7 +466,7 @@ router.delete('/logout', authenticate, asyncHandler(async (req, res) => {
   const result = await AuthService.logout(req.user._id, req.token, extractRefreshToken(req), req);
 
   if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+    return sendError(res, result.message, result.statusCode, result.errors);
   }
 
   res.clearCookie('accessToken', {
@@ -412,7 +511,7 @@ router.delete('/logout-all', authenticate, asyncHandler(async (req, res) => {
   const result = await AuthService.logoutAll(req.user._id, req);
 
   if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+    return sendError(res, result.message, result.statusCode, result.errors);
   }
 
   res.clearCookie('accessToken', {

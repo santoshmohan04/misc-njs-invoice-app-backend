@@ -27,6 +27,83 @@ class InvoiceRepository extends BaseRepository {
     });
   }
 
+  async listForMerchant(merchantId, filters) {
+    const { limit, skip, search, status, startDate, endDate, sortBy, sortOrder } = filters;
+    const match = { merchant: merchantId };
+    if (status && status !== 'draft') match.status = status;
+    if (status === 'draft') match.$and = [{ $or: [{ status: 'draft' }, { status: { $exists: false } }] }];
+    if (startDate || endDate) {
+      const boundedEnd = endDate || new Date();
+      const boundedStart = startDate || new Date(boundedEnd.getTime() - 366 * 24 * 60 * 60 * 1000);
+      match.issued = {};
+      match.issued.$gte = boundedStart;
+      match.issued.$lte = boundedEnd;
+    }
+    if (search) {
+      const safeSearch = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const customers = await require('../../models/customer').Customer.find({
+        merchant: merchantId,
+        $or: [
+          { name: { $regex: safeSearch, $options: 'i' } },
+          { company: { $regex: safeSearch, $options: 'i' } },
+          { email: { $regex: safeSearch, $options: 'i' } },
+        ],
+      }).select('_id').limit(500);
+      const searchClause = { $or: [
+        { number: { $regex: safeSearch, $options: 'i' } },
+        { customer: { $in: customers.map((customer) => customer._id) } },
+      ] };
+      match.$and = [...(match.$and || []), searchClause];
+    }
+
+    const sort = { [sortBy]: sortOrder === 'asc' ? 1 : -1, _id: sortOrder === 'asc' ? 1 : -1 };
+    const [documents, total] = await Promise.all([
+      this.model.find(match)
+        .select('number customer issued due subtotal discount tax total currency currencyPrecision status createdAt updatedAt')
+        .populate({ path: 'customer', select: 'name company email' })
+        .populate({ path: 'payment', select: 'status amount amount_paid amount_due currency' })
+        .sort(sort).skip(skip).limit(limit),
+      this.model.countDocuments(match),
+    ]);
+    const ids = documents.map((invoice) => invoice._id);
+    const deliveryRows = ids.length
+      ? await InvoiceDelivery.aggregate([
+          { $match: { merchantId: new (require('mongoose').Types.ObjectId)(merchantId), invoiceId: { $in: ids } } },
+          { $sort: { createdAt: -1 } },
+          { $group: { _id: '$invoiceId', status: { $first: '$status' }, createdAt: { $first: '$createdAt' } } },
+        ])
+      : [];
+    const deliveries = new Map(deliveryRows.map((row) => [String(row._id), { status: row.status, updatedAt: row.createdAt }]));
+    return {
+      documents,
+      total,
+      deliveries,
+      hasMore: skip + documents.length < total,
+    };
+  }
+
+  async findDetailForMerchant(invoiceId, merchantId) {
+    return this.model.findOne({ _id: invoiceId, merchant: merchantId })
+      .populate({ path: 'customer', select: 'name company email phone addresses merchant' })
+      .populate({ path: 'items.item', select: 'name description merchant' })
+      .populate({ path: 'payment' });
+  }
+
+  async transitionStatus(invoiceId, merchantId, fromStatus, toStatus, actorId, reason) {
+    const now = new Date();
+    const updates = {
+      $set: { status: toStatus },
+      $push: { statusHistory: { from: fromStatus, to: toStatus, actorId, reason, changedAt: now } },
+    };
+    if (toStatus === 'archived') updates.$set.archivedAt = now;
+    if (toStatus === 'void') updates.$set.voidedAt = now;
+    return this.model.findOneAndUpdate(
+      { _id: invoiceId, merchant: merchantId, ...(fromStatus === 'draft' ? { status: { $in: ['draft', null] } } : { status: fromStatus }) },
+      updates,
+      { new: true, runValidators: true }
+    );
+  }
+
   async allocateNextNumber(merchantId) {
     // The counter increment is atomic per merchant. The bounded retry handles
     // two requests racing to create the first counter document for an account.
@@ -60,7 +137,7 @@ class InvoiceRepository extends BaseRepository {
   async updateForMerchant(invoiceId, merchantId, invoiceData) {
     const { number, merchant, payment, ...editableData } = invoiceData;
     return this.model.findOneAndUpdate(
-      { _id: invoiceId, merchant: merchantId },
+      { _id: invoiceId, merchant: merchantId, status: { $in: ['draft', null] }, issuedSnapshot: { $exists: false } },
       { $set: editableData },
       { new: true, runValidators: true }
     );
@@ -76,16 +153,32 @@ class InvoiceRepository extends BaseRepository {
 
   async freezeIssuedSnapshot(invoiceId, merchantId, snapshot) {
     return this.model.findOneAndUpdate(
-      { _id: invoiceId, merchant: merchantId, status: 'draft', issuedSnapshot: { $exists: false } },
+      { _id: invoiceId, merchant: merchantId, status: { $in: ['draft', null] }, issuedSnapshot: { $exists: false } },
       { $set: { issuedSnapshot: snapshot } },
       { new: true }
     );
   }
 
-  async markIssued(invoiceId, merchantId) {
+  async markIssued(invoiceId, merchantId, actorId) {
+    const now = new Date();
     return this.model.findOneAndUpdate(
-      { _id: invoiceId, merchant: merchantId, status: 'draft', issuedSnapshot: { $exists: true } },
-      { $set: { status: 'issued' } },
+      { _id: invoiceId, merchant: merchantId, status: { $in: ['draft', null] }, issuedSnapshot: { $exists: true } },
+      {
+        $set: { status: 'issued' },
+        $push: { statusHistory: { from: 'draft', to: 'issued', actorId, reason: 'Accepted for delivery', changedAt: now } },
+      },
+      { new: true }
+    );
+  }
+
+  async markPaidFromPayment(invoiceId, merchantId, actorId) {
+    const now = new Date();
+    return this.model.findOneAndUpdate(
+      { _id: invoiceId, merchant: merchantId, status: 'issued' },
+      {
+        $set: { status: 'paid' },
+        $push: { statusHistory: { from: 'issued', to: 'paid', actorId, reason: 'Payment completed', changedAt: now } },
+      },
       { new: true }
     );
   }
@@ -169,7 +262,7 @@ class InvoiceRepository extends BaseRepository {
   async getStatistics(merchantId) {
     const mongoose = require('mongoose');
     const pipeline = [
-      { $match: { merchant: new mongoose.Types.ObjectId(merchantId) } },
+      { $match: { merchant: new mongoose.Types.ObjectId(merchantId), status: { $nin: ['void', 'archived'] } } },
       {
         $lookup: {
           from: 'payments',
@@ -181,7 +274,8 @@ class InvoiceRepository extends BaseRepository {
       { $unwind: { path: '$paymentRecord', preserveNullAndEmptyArrays: true } },
       {
         $group: {
-          _id: null,
+          _id: '$currency',
+          currency: { $first: '$currency' },
           totalInvoices: { $sum: 1 },
           totalAmount: { $sum: '$total' },
           paidAmount: {
@@ -207,7 +301,7 @@ class InvoiceRepository extends BaseRepository {
           pendingAmount: {
             $sum: {
               $cond: [
-                { $ne: ['$paymentRecord.status', 'completed'] },
+                { $and: [{ $eq: ['$status', 'issued'] }, { $ne: ['$paymentRecord.status', 'completed'] }] },
                 '$total',
                 0
               ]
@@ -218,12 +312,7 @@ class InvoiceRepository extends BaseRepository {
     ];
 
     const result = await this.model.aggregate(pipeline);
-    return result[0] || {
-      totalInvoices: 0,
-      totalAmount: 0,
-      paidAmount: 0,
-      pendingAmount: 0
-    };
+    return result;
   }
 }
 

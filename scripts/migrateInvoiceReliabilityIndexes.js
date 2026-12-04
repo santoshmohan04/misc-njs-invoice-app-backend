@@ -33,6 +33,9 @@ const run = async () => {
     deliveryKeys: (await collectionExists('invoice_deliveries'))
       ? await duplicateGroups(deliveries, { merchantId: '$merchantId', key: '$idempotencyKey' })
       : [],
+    activeDeliveries: (await collectionExists('invoice_deliveries'))
+      ? await duplicateGroups(deliveries, { merchantId: '$merchantId', activeInvoiceKey: '$activeInvoiceKey' }, { activeInvoiceKey: { $type: 'string' } })
+      : [],
   };
   const conflicts = Object.values(duplicates).some((groups) => groups.length > 0);
   console.log(`Mode: ${APPLY ? 'APPLY' : 'DRY RUN'}`);
@@ -51,6 +54,8 @@ const run = async () => {
       name: 'merchant_1_createIdempotencyKey_1',
     }
   );
+  await invoices.createIndex({ merchant: 1, createdAt: -1, _id: -1 }, { name: 'merchant_createdAt_id_desc' });
+  await invoices.createIndex({ merchant: 1, status: 1, issued: -1, _id: -1 }, { name: 'merchant_status_issued_id_desc' });
   await idem.createIndex(
     { tenantId: 1, operation: 1, key: 1 },
     { unique: true, name: 'tenant_operation_key_unique' }

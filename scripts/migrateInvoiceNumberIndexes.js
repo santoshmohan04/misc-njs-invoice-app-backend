@@ -2,6 +2,7 @@ require('dotenv').config();
 const mongoose = require('mongoose');
 
 const APPLY = process.argv.includes('--apply');
+const FINALIZE_LEGACY_INDEXES = process.argv.includes('--finalize-legacy-indexes');
 const INVOICE_INDEX = 'merchant_1_number_1';
 const COUNTER_INDEX = 'merchant_1_unique';
 
@@ -72,34 +73,43 @@ const run = async () => {
     : [];
 
   const indexes = invoicesExists ? await invoices.indexes() : [];
-  console.log(`Mode: ${APPLY ? 'APPLY' : 'DRY RUN'}`);
+  console.log(`Mode: ${FINALIZE_LEGACY_INDEXES ? 'FINALIZE LEGACY INDEXES' : (APPLY ? 'APPLY ADDITIVE INDEXES' : 'DRY RUN')}`);
   console.log(`Scoped duplicate groups: ${duplicateTenants.length}`);
   console.log(`Invoice indexes present: ${indexes.map((index) => index.name).join(', ') || '(none)'}`);
   console.log(`Existing INV-numeric counters to seed: ${legacySequences.length}`);
 
-  if (!APPLY) {
+  if (!APPLY && !FINALIZE_LEGACY_INDEXES) {
     console.log('No data or indexes changed. Re-run with --apply after reviewing the output and backing up the database.');
     return;
   }
 
-  if (!invoicesExists) {
+  if (!invoicesExists && APPLY) {
     await db.createCollection('invoices');
   }
 
-  await invoices.createIndex({ merchant: 1, number: 1 }, { unique: true, name: INVOICE_INDEX });
-  const counters = db.collection('invoice_counters');
-  await counters.createIndex({ merchant: 1 }, { unique: true, name: COUNTER_INDEX });
+  if (APPLY) {
+    await invoices.createIndex({ merchant: 1, number: 1 }, { unique: true, name: INVOICE_INDEX });
+    const counters = db.collection('invoice_counters');
+    await counters.createIndex({ merchant: 1 }, { unique: true, name: COUNTER_INDEX });
 
-  for (const entry of legacySequences) {
-    if (entry._id) {
-      await counters.updateOne(
-        { merchant: entry._id },
-        { $max: { sequence: Number(entry.sequence) || 0 } },
-        { upsert: true }
-      );
+    for (const entry of legacySequences) {
+      if (entry._id) {
+        await counters.updateOne(
+          { merchant: entry._id },
+          { $max: { sequence: Number(entry.sequence) || 0 } },
+          { upsert: true }
+        );
+      }
     }
+    console.log('Additive invoice number indexes and counters are ready. Legacy indexes are retained.');
+    console.log('After the new application version is live, rerun with -- --finalize-legacy-indexes.');
+    return;
   }
 
+  const currentIndexes = await invoices.indexes();
+  if (!currentIndexes.some((index) => index.name === INVOICE_INDEX)) {
+    throw new Error('The tenant-scoped unique index must exist before legacy indexes can be dropped');
+  }
   for (const oldName of ['number_1', 'number_1_customer_1']) {
     if (indexes.some((index) => index.name === oldName)) {
       await invoices.dropIndex(oldName);
@@ -107,7 +117,7 @@ const run = async () => {
     }
   }
 
-  console.log('Invoice number index migration completed.');
+  console.log('Legacy invoice number indexes were removed after explicit finalization.');
 };
 
 run()

@@ -60,7 +60,10 @@ const components = {
       type: 'object',
       properties: {
         success: { type: 'boolean', example: false },
+        code: { type: 'string', example: 'INVOICE_NOT_FOUND' },
         message: { type: 'string', example: 'An error occurred' },
+        errors: { oneOf: [{ type: 'array', items: {} }, { type: 'object', additionalProperties: true }] },
+        meta: { type: 'object', properties: { correlationId: { type: 'string' } } },
       },
     },
     ValidationErrorResponse: {
@@ -104,6 +107,18 @@ const components = {
         password: { type: 'string', example: 'SecurePass123' },
       },
     },
+    PasswordResetRequest: {
+      type: 'object', required: ['email'], additionalProperties: false,
+      properties: { email: { type: 'string', format: 'email' } },
+    },
+    PasswordResetConfirm: {
+      type: 'object', required: ['token', 'password'], additionalProperties: false,
+      properties: { token: { type: 'string' }, password: { type: 'string', minLength: 8, maxLength: 128 } },
+    },
+    OneTimeTokenRequest: {
+      type: 'object', required: ['token'], additionalProperties: false,
+      properties: { token: { type: 'string' } },
+    },
     UserEditRequest: {
       type: 'object',
       required: ['phone', 'address', 'base_currency'],
@@ -119,6 +134,8 @@ const components = {
       properties: {
         accessToken: { type: 'string', example: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...' },
         refreshToken: { type: 'string', example: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...' },
+        tokenType: { type: 'string', example: 'Bearer' },
+        expiresIn: { type: 'integer', description: 'Access token lifetime in seconds', example: 900 },
       },
     },
     User: {
@@ -127,6 +144,7 @@ const components = {
         _id: { type: 'string', example: '64a1b2c3d4e5f6a7b8c9d0e1' },
         name: { type: 'string', example: 'John Doe' },
         email: { type: 'string', example: 'john@example.com' },
+        emailVerified: { type: 'boolean', example: false },
         company: { type: 'string', example: 'ABC Corp' },
         phone: { type: 'string', example: '+1234567890' },
         address: { type: 'string', example: '123 Main St' },
@@ -293,6 +311,13 @@ const components = {
         payment: { type: 'string', example: '64a1b2c3d4e5f6a7b8c9d0e4' },
       },
     },
+    InvoiceStatusRequest: {
+      type: 'object', required: ['status'], additionalProperties: false,
+      properties: {
+        status: { type: 'string', enum: ['void', 'archived'] },
+        reason: { type: 'string', maxLength: 500 },
+      },
+    },
     Invoice: {
       type: 'object',
       properties: {
@@ -315,6 +340,9 @@ const components = {
         status: { type: 'string', enum: ['draft', 'issued', 'paid', 'void', 'archived'] },
         snapshot: { $ref: '#/components/schemas/InvoiceSnapshot' },
         issuedSnapshot: { $ref: '#/components/schemas/InvoiceSnapshot' },
+        statusHistory: { type: 'array', items: { type: 'object' } },
+        archivedAt: { type: 'string', format: 'date-time', nullable: true },
+        voidedAt: { type: 'string', format: 'date-time', nullable: true },
         merchant: { type: 'string', example: '64a1b2c3d4e5f6a7b8c9d0e1' },
         createdAt: { type: 'string', format: 'date-time' },
         updatedAt: { type: 'string', format: 'date-time' },

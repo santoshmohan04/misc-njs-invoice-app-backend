@@ -1,7 +1,8 @@
 const { User } = require("../../models/user");
-const { extractToken, createErrorResponse } = require("../utils/authUtils");
+const { extractToken } = require("../utils/authUtils");
 const config = require('../config/config');
 const Logger = require('../utils/logger');
+const { sendError } = require('../helpers/responseHelper');
 
 /**
  * Authentication middleware
@@ -12,35 +13,23 @@ const authenticate = async (req, res, next) => {
     const token = extractToken(req);
 
     if (!token) {
-      return res.status(401).json(createErrorResponse("Access denied. No token provided.", 401));
+      return sendError(res, "Access denied. No token provided.", 401, { code: 'AUTHENTICATION_REQUIRED' });
     }
 
     const user = await User.findUserByToken(token);
 
     if (!user) {
-      return res.status(401).json(createErrorResponse("Invalid token.", 401));
+      return sendError(res, "Invalid token.", 401, { code: 'INVALID_ACCESS_TOKEN' });
     }
 
     if (user.lastActivityAt) {
       const inactivityMs = Date.now() - new Date(user.lastActivityAt).getTime();
       if (inactivityMs > config.auth.inactivityTimeoutMs) {
-        return res.status(401).json(createErrorResponse('Session expired due to inactivity.', 401));
+        return sendError(res, 'Session expired due to inactivity.', 401, { code: 'SESSION_INACTIVE' });
       }
     }
 
-    const currentIp = req.ip;
-    const currentUserAgent = req.get('User-Agent');
-    if (user.lastLoginIp && user.lastLoginIp !== currentIp) {
-      Logger.warn('suspicious.login.ip_change', {
-        userId: user._id,
-        previousIp: user.lastLoginIp,
-        currentIp,
-      });
-    }
-
     user.lastActivityAt = new Date();
-    user.lastLoginIp = currentIp;
-    user.lastUserAgent = currentUserAgent;
     await user.save();
 
     // Attach user and token to request object
@@ -49,8 +38,8 @@ const authenticate = async (req, res, next) => {
 
     next();
   } catch (error) {
-    console.error("Authentication error:", error.message);
-    return res.status(401).json(createErrorResponse("Invalid token.", 401));
+    Logger.warn('authentication.request_rejected', { errorName: error.name });
+    return sendError(res, "Invalid token.", 401, { code: 'INVALID_ACCESS_TOKEN' });
   }
 };
 

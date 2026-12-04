@@ -25,8 +25,12 @@ const errorEnvelope = ({
   errors = null,
   meta = {},
 } = {}) => {
+  const code = errors && !Array.isArray(errors) && errors.code
+    ? errors.code
+    : `HTTP_${statusCode}`;
   const response = {
     success: false,
+    code,
     message,
     statusCode,
     meta: buildMeta(meta),

@@ -2,7 +2,7 @@
 
 ## Purpose and status
 
-This plan maps mobile client requirements to backend code. Steps 1-6 are implemented in source, but the number and reliability index migrations, deployment, and integration verification remain pending. Steps 7-12 remain proposed or partially implemented as described below. The API retains `GET /api/invoice/all` and `POST /api/invoice/send`; invoice writes prefer `POST /api/invoice/create` and `PUT /api/invoice/:invoiceId`, with a deprecated `POST /api/invoice/edit` adapter.
+This plan maps mobile client requirements to backend code. Steps 1-11 now have source implementations, while step 12 has a documented staged rollout and migration tooling. Item-price, auth-token, invoice-number, and reliability migrations, deployment, owner sign-off, and runtime/integration verification remain pending. The API retains `GET /api/invoice/all` and `POST /api/invoice/send`; invoice writes prefer `POST /api/invoice/create` and `PUT /api/invoice/:invoiceId`, with a deprecated `POST /api/invoice/edit` adapter.
 
 For the existing single-merchant data model, use the authenticated user's `_id` as the tenant key (`merchant`). If the product intends multiple users to share one account, agree on the canonical tenant identifier before implementing tenant-scoped indexes or authorization.
 
@@ -36,17 +36,17 @@ For the existing single-merchant data model, use the authenticated user's `_id` 
 
 **Acceptance:** cross-merchant customer, item, invoice, and payment IDs cannot be read, attached, updated, or sent through any route.
 
-### 3. Replace client-assigned invoice numbers with transactional allocation
+### 3. Replace client-assigned invoice numbers with atomic allocation
 
-**Status: implemented in source; database migration must be run before rollout.**
+**Status: implemented in source; additive migration, deployment, then legacy-index cleanup remain pending.**
 
 1. Added a per-merchant `InvoiceCounter` with an atomic `$inc` allocator.
 2. Uses the documented atomic-allocation fallback: a number can be skipped if invoice persistence fails, and collision against an existing invoice retries with the next number. This avoids number reuse and concurrent duplicate allocation without requiring MongoDB transactions.
-3. The model declares a unique `{ merchant: 1, number: 1 }` index. `scripts/migrateInvoiceNumberIndexes.js` checks for per-merchant duplicates, seeds counters from existing `INV-<digits>` values, creates the new index, then drops legacy global/number-customer indexes. Run dry-run first, review, back up, and apply before deploying the new server code.
+3. The model declares a unique `{ merchant: 1, number: 1 }` index. `scripts/migrateInvoiceNumberIndexes.js` checks per-merchant duplicates, seeds counters from existing `INV-<digits>` values, and creates the new index additively. Apply it before deploying the new server code; after deployment is confirmed, explicitly use `--finalize-legacy-indexes` to drop the old global/number-customer indexes.
 4. Create assigns the number server-side. Update uses invoice ID plus merchant; number-based upsert has been removed.
 5. Create/update return the canonical invoice document and assigned number.
 
-**Acceptance status:** source paths are implemented. Concurrent allocation and migration are not runtime-verified; do not deploy until the index migration is applied successfully.
+**Acceptance status:** source paths are implemented. Concurrent allocation and migration are not runtime-verified; deploy only after additive indexes/counters succeed, and finalize legacy indexes after the new code is live.
 
 **Acceptance:** concurrent creates for one tenant receive distinct numbers and different tenants may use the same number. Failed inserts do not reuse a reserved number. Create retry behavior is covered under step 5; runtime verification remains pending.
 
@@ -86,63 +86,73 @@ For the existing single-merchant data model, use the authenticated user's `_id` 
 
 ### 7. Formalize invoice lifecycle and immutable history
 
-1. Define `draft`, `issued`, `partially_paid` (if supported), `paid`, `void`, and `archived` semantics and allowed transitions.
-2. Permit draft edits; prohibit rewriting accounting fields on issued/paid invoices. Use credit/void flows for corrections where legally/product-required.
-3. Define deletion rules. Prefer soft-delete/archive for records with accounting history.
-4. Store status transition audit events and actor/timestamp/reason.
-5. Clarify whether customer/item snapshots are created on draft save or issue; issued records must use a stable snapshot.
+**Status: implemented in source; existing records need rollout inventory and runtime verification.**
 
-**Acceptance:** invalid transitions are rejected consistently and issued/paid invoice history remains explainable and exportable.
+1. Statuses are `draft`, `issued`, `paid`, `void`, and `archived`. Partial payments are not supported. First successful provider acceptance moves draft to issued; payment completion moves issued to paid. Draft/issued can be voided or archived; paid can only be archived; void can be archived; archived is terminal. Refunds do not rewrite paid history.
+2. Drafts may be edited. Once an issued snapshot has been frozen, accounting fields cannot be edited even if provider acceptance is uncertain. Issued/paid values are retained for history; corrections require void/archive and a separate replacement invoice process.
+3. `DELETE /api/invoice/:invoiceId` archives; no hard delete is exposed. `PATCH /api/invoice/:invoiceId/status` supports void/archive with an optional reason.
+4. Invoice document status history records actor, transition, reason, and timestamp in the same MongoDB document update. Durable audit log events are also written for user-initiated transitions and payment completion.
+5. Draft save captures a customer/item snapshot; first send freezes `issuedSnapshot`. PDF/export reads the frozen snapshot.
+
+**Acceptance status:** transitions and snapshot restrictions are present. Existing statusless records need an inventory review; no status backfill is automatic because old sent state cannot be inferred reliably.
 
 ### 8. Add paginated invoice list and detail APIs
 
-1. Add bounded pagination (cursor preferred for large/changing lists; otherwise capped `limit` and `skip`).
-2. Add tenant-scoped search, status/date filters, and allow-listed sort fields/directions.
-3. Return a compact response with invoice ID, number, status, dates, customer summary, total, currency, and payment/delivery summaries. Do not populate full customer/item records for every row.
-4. Return pagination metadata and a stable invoice detail endpoint for full snapshot data.
-5. Add indexes based on measured query patterns, including tenant plus common sort/filter fields.
+**Status: implemented in source; query performance and client adoption remain pending.**
 
-**Acceptance:** list results are bounded, stable under pagination, scoped to the tenant, and the mobile client can render rows without fetching every record.
+1. `GET /api/invoice/all` now uses bounded `limit` (1–100) and `skip` (max 10000); it supports text search, status, issue-date range, and allow-listed sort fields/order.
+2. List rows are compact and include customer, payment, and latest delivery summaries. Pagination returns `limit`, `skip`, `total`, and `hasMore`.
+3. `GET /api/invoice/:invoiceId` returns a tenant-scoped detail with snapshot and related records. Search/customer queries and related records remain tenant-scoped.
+4. Compound tenant/date/status indexes are included in the reliability index migration. Validate explain plans and latency with production-like data before adding further indexes.
+
+**Acceptance status:** bounded query code and indexes are present. Offset pagination can shift during concurrent inserts; use cursor pagination if measurements show this is problematic.
 
 ### 9. Complete authentication and session behavior
 
-1. Keep password hashing and configured access/refresh expiration, but document exact expiry and token storage expectations.
-2. Rotate refresh tokens on every successful refresh in one atomic operation. Revoke the old token and store a token-family/reuse marker; on reuse, revoke the family/session and require re-authentication.
-3. Revoke the current refresh session on logout and all sessions on logout-all in both the refresh-token store and legacy token representation during migration.
-4. Add password reset and email verification token flows with one-time use, expiry, rate limits, and audit events.
-5. Return a stable typed refresh DTO. Decide whether mobile clients use secure headers/body storage while browser clients use HTTP-only cookies; avoid requiring cookies for native clients.
-6. Migrate away from storing raw refresh tokens in multiple user documents where practical; store a hash of refresh tokens at rest.
+**Status: implemented in source; migration, mail configuration, and client adoption remain pending.**
 
-**Acceptance:** stolen/reused refresh tokens cannot silently extend a session; logout/reset actions revoke the intended session(s); mobile receives a stable response shape.
+1. Defaults are 15-minute access tokens and 7-day refresh tokens, configurable through `JWT_ACCESS_EXPIRATION` and `JWT_REFRESH_EXPIRATION`. Password inputs are preserved exactly and bcrypt-hashed.
+2. Refresh rotates the refresh token, marks its predecessor consumed, retains a family marker, and revokes the family when a consumed token is reused. The response is `{ accessToken, refreshToken, tokenType, expiresIn }`; the rotated refresh is also sent in supported headers/cookies. Rotation uses atomic compare-and-set on the predecessor, but successor creation and access-token persistence are not one MongoDB transaction.
+3. Logout revokes the presented refresh token; logout-all and password reset revoke all dedicated refresh-token records and user access tokens.
+4. Password reset uses a generic request response, hashed one-time tokens (30-minute expiry), and session revocation. Email verification uses hashed one-time tokens (24-hour expiry). Verification status is recorded but is not yet required for login.
+5. Refresh tokens are stored as SHA-256 hashes for new sessions. After deploying code that reads both formats, `npm run migrate:auth-token-storage` reports normalized-email conflicts, hashes legacy refresh token records, and removes raw refresh tokens from `User.tokens`.
+6. Native clients can use response body or `x-refresh-token`; browser clients can use the configured HTTP-only cookies.
+
+**Acceptance status:** flows are present. Verify concurrent refresh/reuse and email delivery in a non-production environment; existing raw-token cleanup migration and client rollout remain pending.
 
 ### 10. Make list/reporting semantics explicit
 
-1. Preserve existing aggregate endpoints where useful, but document date basis, timezone, status inclusion, and currency handling for each metric.
-2. Never sum values across currencies without conversion; return per-currency aggregates or an explicitly defined conversion basis.
-3. Add aggregate endpoints only where client aggregation over paginated data cannot answer the question.
-4. Include supported filters and bounded date ranges.
+**Status: implemented in source and API documentation; accounting/date data review remains pending.**
 
-**Acceptance:** analytics definitions are documented and totals cannot silently mix currency or date semantics.
+1. Date filters are UTC instants with a maximum 366-day range; omitted ranges default to the most recent 366 days. Revenue dates use `paid_on`, then `processedAt`, then legacy `createdAt`; monthly trends group by UTC month.
+2. Revenue includes completed payments; payment analytics include all statuses; invoice aging includes issued invoices and uses issue date for filtering and elapsed UTC days past due for buckets; outstanding includes issued invoices; top customers includes draft/issued/paid invoices and excludes void/archived.
+3. Reports group by currency and never convert or sum across currencies. Top customer totals are split per currency.
+
+**Acceptance status:** implemented; confirm definitions with product/accounting owners and inspect legacy payment timestamps/currency values.
 
 ### 11. Standardize operational responses and logs
 
-1. Keep correlation IDs and decide on a single public header (`X-Request-ID` or `X-Correlation-ID`); echo it in every response and include it in logs.
-2. Add stable error `code` fields while retaining human-readable `message` fields for compatibility.
-3. Remove request bodies, invoice payloads, passwords, tokens, email addresses, and financial details from general logs. Log identifiers and redacted metadata only.
-4. Add API versioning and deprecation policy to API docs and Swagger.
-5. Document rate limits, `Retry-After`, and limits for login, refresh/reset, invoice send, and other expensive operations.
+**Status: implemented in source and API docs; infrastructure-level log review remains pending.**
 
-**Acceptance:** support can trace a request by ID and clients can branch on error codes without parsing messages; logs do not expose credentials or unnecessary personal/financial data.
+1. `X-Correlation-ID` is the single public request identifier. The server validates or generates it, echoes it, and includes it in response metadata and request logs. Responses include `X-API-Version: 1`.
+2. Error envelopes have stable top-level `code` plus compatible `message`; unspecified errors use `HTTP_<status>`.
+3. General request logs omit IP, user-agent, query string, request body, and error message. Logger metadata redacts keys associated with credentials, personal data, and money.
+4. `/api` is v1; breaking contracts will use `/api/v2`. The policy is at least 90 days' notice before an announced endpoint sunset. The legacy `/invoice/edit` route sends a `Deprecation` header.
+5. Limits and `Retry-After` behavior are documented: general 100/15m, login/register 5/15m, refresh 30/15m, recovery 5/hour, send 10/hour per IP.
+
+**Acceptance status:** source contracts are present. Verify reverse-proxy behavior, log sinks, and actual rate-limit handling in deployment.
 
 ### 12. Migrate safely and release in stages
 
-1. Inventory existing invoices for duplicate numbers, missing ownership links, invalid totals, and records without snapshots.
-2. Add indexes and new fields with a migration script; do not drop old indexes or fields until data has been checked and the new application version is live.
-3. Introduce the new response fields and endpoints compatibly, then update the client, then make server-authoritative fields required.
-4. Use feature flags or a staged rollout for number allocation, send deduplication, and snapshot exports.
-5. Monitor duplicate-key errors, idempotency conflicts, delivery outcomes, refresh reuse events, and list latency.
+**Status: rollout tooling and sequence documented; database changes and deployment are pending.**
 
-**Acceptance:** migration is repeatable, rollback strategy is documented, and rollout metrics show correct behavior before legacy paths are removed.
+1. `npm run audit:invoice-migration-readiness` performs a read-only inventory of duplicate tenant numbers, missing ownership fields, invalid/missing totals, customer/item ownership mismatches, total BSON types, and invoices without snapshots/status. Resolve ambiguous legacy status/snapshot records manually.
+2. Run dry-runs and back up before applying item-price, invoice-number, and reliability-index migrations. Add the scoped number index/counters while old code remains; deploy the new code; then remove legacy number indexes. Run the auth-token hash migration after the new code is live so old token records remain readable through the transition.
+3. Roll out API/client changes in staging, then a small production cohort, then general availability. Existing fields/routes remain compatible during transition; no destructive data migration should precede backup and owner review.
+4. This implementation uses staged deployment rather than a runtime feature-flag framework. Rollback after per-tenant duplicate invoice numbers exist is forward-only; retain the pre-migration database backup and old application artifact.
+5. Monitor duplicate-key errors, idempotency conflicts, delivery outcomes/unknowns, refresh reuse events, rate limits, report currency groups, and list latency.
+
+**Acceptance status:** scripts are idempotent/read-only by default and rollout policy is documented. No migration has been run and no deployment metrics are available.
 
 ## Current code areas to update
 

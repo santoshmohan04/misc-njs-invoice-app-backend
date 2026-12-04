@@ -47,6 +47,7 @@ Errors are returned with appropriate HTTP status codes and detailed messages:
   "statusCode": 400
 }
 ```
+All error responses also include a stable top-level `code` (specific code when available, otherwise `HTTP_<status>`). The `meta.correlationId` value is echoed in the `X-Correlation-ID` response header. Responses identify the contract with `X-API-Version: 1`.
 
 ## Health Check
 ```
@@ -60,6 +61,10 @@ Returns server health status and basic information.
 - `POST /user/register` - Register new user
 - `POST /user/login` - User login
 - `POST /user/refresh` - Refresh access token
+- `POST /user/password-reset/request` - Request password reset instructions (generic response)
+- `POST /user/password-reset/confirm` - Set a new password with a one-time token
+- `POST /user/email-verification/request` - Send email verification link
+- `POST /user/email-verification/confirm` - Verify email with a one-time token
 - `POST /user/edit` - Update user profile
 - `DELETE /user/logout` - Logout single session
 - `DELETE /user/logout-all` - Logout all sessions
@@ -88,8 +93,13 @@ Returns server health status and basic information.
 - `PUT /invoice/:invoiceId` - Update an invoice by ID within the authenticated merchant account
 - `POST /invoice/edit` - Deprecated migration route; include `invoiceId` to update. A submitted `number` without `invoiceId` is rejected with `409`; use `/invoice/create` for new invoices. Any submitted `number` is ignored.
 - `GET /invoice/all` - Get all invoices
+- `GET /invoice/:invoiceId` - Get a merchant-scoped invoice with snapshots and related records
+- `PATCH /invoice/:invoiceId/status` - Void or archive an invoice with an optional reason
+- `DELETE /invoice/:invoiceId` - Archive an invoice; invoice records are never hard-deleted through this API
 - `POST /invoice/send` - Send invoice via email
 - `GET /invoice/statistics` - Get invoice statistics
+
+`GET /invoice/all` accepts `limit` (1–100, default 25), `skip` (0–10000, default 0), `search` (invoice number or customer name/company/email), `status`, `startDate`, `endDate`, `sortBy` (`createdAt`, `issued`, `due`, `number`, `total`), and `sortOrder` (`asc` or `desc`). Date filters use invoice `issued` date. The response includes compact customer, payment and latest delivery summaries plus `{ limit, skip, total, hasMore }` pagination metadata.
 
 ### Invoice contract (current migration release)
 
@@ -99,11 +109,36 @@ Returns server health status and basic information.
 - Create (`/invoice/create` and create-through-`/invoice/edit`) and send require an `Idempotency-Key` header containing 8–128 letters, digits, `.`, `_`, `:`, or `-`. Keys are scoped by tenant and operation. Matching completed requests replay the saved response; reuse with a different request conflicts; in-progress requests return 409. Generic idempotency records expire after 24 hours; do not intentionally recycle keys.
 - Create and update both check that the referenced customer and every item belong to the authenticated merchant. Update is scoped by both invoice ID and merchant. The customer identity, invoice number, merchant, and payment relationship cannot be changed by the update endpoint.
 - Create/update totals are calculated server-side. Submit customer, issue/due dates, item IDs, quantities, and optional fixed amount `discount`. Catalog item `price` (decimal string or number; Decimal128 at rest) and `taxRateBps` (0–10000 basis points) are used; submitted subtotal/total values are ignored. The discount is allocated proportionally to lines, then line tax is rounded half-up to currency precision. Merchant `base_currency` determines currency and precision. Monetary values are returned as decimal strings alongside `currency` and `currencyPrecision`.
+- Invoice lifecycle is `draft` → `issued` → `paid`, with permitted `void`/`archived` transitions described in `docs/BACKEND_CHANGE_PLAN.md`. Partial payments are not currently supported. Issued accounting fields cannot be edited; void/archive retain history. Payment completion marks an issued invoice paid; refunds do not erase paid history.
 - Draft snapshots capture customer/item details. First send freezes `issuedSnapshot`; PDF exports use that snapshot and issued invoices cannot be edited. Old records without snapshots use best-effort current reference data when sent.
 - `POST /invoice/send` requires its own idempotency key. It returns a delivery DTO; `GET /invoice/:invoiceId/delivery` retrieves account-scoped delivery history. States are `queued`, `sending`, `sent`, `failed`, and `outcome_unknown`. `sent` means the provider accepted the target recipient. Definite failures can be intentionally retried with a new key; an unknown outcome remains locked pending operator reconciliation.
-- Before deploying, run `npm run migrate:invoice-number-indexes` in dry-run mode, review its output and resolve any duplicate `{ merchant, number }` records, then run it with `-- --apply`. Back up the database first. The migration creates the new compound index, seeds counters from existing `INV-<digits>` numbers, and removes the legacy number indexes.
+- Before deploying, run `npm run migrate:invoice-number-indexes` in dry-run mode, review its output and resolve duplicate `{ merchant, number }` records, then back up and run `-- --apply` to add the new index and seed counters. Keep old indexes until the new code is live, then use `-- --finalize-legacy-indexes` to remove them.
 - Also run `npm run migrate:invoice-reliability-indexes` in dry-run mode and inspect duplicate key groups before applying with `-- --apply`. This creates the invoice-create, idempotency, and delivery uniqueness/TTL indexes. Back up the database before either apply operation.
 - Run `npm run migrate:item-prices-decimal128` in dry-run mode, inspect invalid values and type counts, back up, then apply with `-- --apply`. Numeric conversion preserves representable decimal text but cannot restore precision lost in previously stored BSON doubles.
+- Run `npm run audit:invoice-migration-readiness` for a read-only report of duplicate numbers, missing ownership fields, monetary BSON types, customer ownership mismatches, and invoices without snapshots.
+- The number-index migration is staged: use `-- --apply` for additive indexes/counters while the old application remains live, deploy the new code, then explicitly run `npm run migrate:invoice-number-indexes -- --finalize-legacy-indexes` to remove old number indexes.
+- After deploying code that reads both token formats, run `npm run migrate:auth-token-storage` in dry-run mode, resolve normalized-email conflicts, back up, then use `-- --apply` to hash existing refresh tokens and remove legacy raw refresh-token entries from user documents.
+
+### Reporting semantics
+
+- Reporting date filters are UTC instants and are capped at 366 days; omitted ranges default to the most recent 366 days.
+- Revenue uses payment `paid_on`, then `processedAt`, then `createdAt` for legacy records; completed payments only. Monthly trends group in UTC.
+- Payment analytics use the same date basis and include all payment statuses.
+- Invoice aging uses invoice `issued` date for the requested range, includes issued invoices only, and buckets outstanding balances by UTC elapsed days past `due`.
+- Outstanding balance includes issued invoices only. Top customers groups invoice totals by currency, includes drafts/issued/paid invoices, and excludes void/archived invoices.
+- Aggregates are returned separately by currency. The API does not convert or sum currencies.
+
+### Versioning and deprecation
+
+The `/api` route family is API version 1 and returns `X-API-Version: 1`. Breaking contract changes will use `/api/v2`; additive fields remain compatible during the v1 support period. A deprecated endpoint will carry a `Deprecation` header, have a documented replacement, and receive at least 90 days' notice before its announced sunset. `POST /api/invoice/edit` is deprecated in favor of `/api/invoice/create` and `PUT /api/invoice/:invoiceId`; no sunset date has been announced.
+
+### Rate limits
+
+- General API: 100 requests per IP per 15 minutes by default.
+- Login and registration: 5 requests per IP per 15 minutes; refresh: 30 per IP per 15 minutes.
+- Password reset and email verification: 5 per IP per hour.
+- Invoice send: 10 requests per IP per hour.
+- Rate-limited responses include `Retry-After` and `code: RATE_LIMITED`.
 
 Create request example:
 
@@ -133,6 +168,8 @@ Send `Idempotency-Key: <opaque-operation-key>` with the request. The successful 
 ## Rate Limiting
 - API routes are rate limited to 100 requests per 15 minutes per IP
 - Login attempts are limited to 5 per 15 minutes per IP
+
+Refresh returns `{ accessToken, refreshToken, tokenType, expiresIn }`; clients should persist both tokens atomically. Refresh-token reuse revokes the token family. Email verification is recorded but does not currently restrict login.
 
 ## Data Validation
 All endpoints use Joi validation schemas to ensure data integrity and provide meaningful error messages.

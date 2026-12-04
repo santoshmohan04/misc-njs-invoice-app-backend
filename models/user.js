@@ -2,6 +2,7 @@ const mongoose = require("mongoose");
 const Schema = mongoose.Schema;
 const jwt = require("jsonwebtoken");
 const _ = require("lodash");
+const { randomUUID } = require('crypto');
 const { hashPassword, comparePassword, generateAccessToken, generateRefreshToken } = require("../src/utils/authUtils");
 const Logger = require('../src/utils/logger');
 const { AUTH_CONSTANTS } = require('../src/constants/api.constants');
@@ -23,12 +24,12 @@ const UserSchema = new Schema({
         type: String,
         unique: true,
         trim: true,
+        lowercase: true,
         required: true,
         minlength: 6
     },
     password: {
         type: String,
-        trim: true,
         required: true,
         minlength: 8
     },
@@ -52,6 +53,7 @@ const UserSchema = new Schema({
         trim: true,
         required: true,
     },
+    emailVerified: { type: Boolean, default: false },
     tokens: [{
         access: {
             type: String,
@@ -126,7 +128,7 @@ UserSchema.index({ email: 1 });
 UserSchema.methods.toJSON = function () {
     const user = this;
     const userObject = user.toObject();
-    return _.pick(userObject, ["_id", "email", "name", "company", "phone", "address", "base_currency", "role", "permissions", "organizationId", "lastLogin", "lastActivityAt", "createdAt", "updatedAt"]);
+    return _.pick(userObject, ["_id", "email", "emailVerified", "name", "company", "phone", "address", "base_currency", "role", "permissions", "organizationId", "lastLogin", "lastActivityAt", "createdAt", "updatedAt"]);
 };
 
 // Instance method to generate access token
@@ -150,7 +152,7 @@ UserSchema.methods.generateAuthToken = async function () {
 // Instance method to generate refresh token
 UserSchema.methods.generateRefreshToken = async function () {
     const user = this;
-    const refreshToken = generateRefreshToken({ _id: user._id });
+    const refreshToken = generateRefreshToken({ _id: user._id, jti: randomUUID() });
     const expiresAt = new Date(Date.now() + this.getRefreshTokenExpirationMs());
 
     // Remove existing refresh tokens

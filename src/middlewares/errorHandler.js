@@ -69,10 +69,10 @@ const errorHandler = (err, req, res, next) => {
  * @param {Function} next - Next middleware function
  */
 const notFoundHandler = (req, res, next) => {
-  const message = `Route ${req.originalUrl} not found`;
-  Logger.warn(`404 Not Found: ${req.method} ${req.originalUrl}`, {
-    ip: req.ip,
-    userAgent: req.get('User-Agent')
+  const message = `Route ${req.path} not found`;
+  Logger.warn(`404 Not Found: ${req.method} ${req.path}`, {
+    correlationId: req.context?.correlationId,
+    path: req.path,
   });
 
   sendError(res, message, 404);

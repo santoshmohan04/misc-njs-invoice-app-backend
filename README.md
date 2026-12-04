@@ -14,7 +14,7 @@ Invoice listings include the associated payment record when one exists.
 - **Account Locking**: Accounts locked for 2 hours after 5 failed login attempts
 - **Multi-Device Support**: Users can be logged in on multiple devices
 - **Logout All**: Ability to logout from all devices/sessions
-- **Token Refresh**: Issues a new access token from a valid refresh token; refresh-token rotation/reuse detection is not implemented
+- **Token Refresh**: Rotates refresh tokens, detects reuse by token family, and revokes reused families; legacy token hashing migration must be applied before rollout
 - **Flexible Token Extraction**: Supports both `x-auth` header and `Authorization: Bearer` header
 
 ### Security Features
@@ -34,7 +34,7 @@ These review documents describe current source observations and proposed work; t
 
 ### Current implementation caveats
 
-The source now includes server-assigned tenant-scoped invoice numbers, ownership checks, server-side accounting and snapshots, create/send idempotency, and delivery records. Apply the item price conversion and both invoice index migrations before rollout. Invoice listing remains unbounded; refresh-token rotation is not implemented. See [`app_improvements.md`](app_improvements.md) for status and evidence.
+The source now includes invoice lifecycle/history, bounded lists, server-side accounting/snapshots, create/send idempotency, delivery records, refresh rotation, and recovery flows. Before rollout, review the read-only invoice inventory and apply the item-price, auth-token, invoice-number, and reliability-index migrations. Runtime/integration verification remains pending. See [`app_improvements.md`](app_improvements.md) for status and evidence.
 
 ## API Documentation (Swagger UI)
 

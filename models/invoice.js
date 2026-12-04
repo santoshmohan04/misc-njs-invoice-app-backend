@@ -84,11 +84,22 @@ const InvoiceSchema = new Schema({
     },
     snapshot: { type: Schema.Types.Mixed, default: undefined },
     issuedSnapshot: { type: Schema.Types.Mixed, default: undefined },
+    statusHistory: [{
+        from: { type: String, required: true },
+        to: { type: String, required: true },
+        actorId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+        reason: { type: String, trim: true, maxlength: 500, default: '' },
+        changedAt: { type: Date, required: true, default: Date.now },
+    }],
+    archivedAt: { type: Date, default: null },
+    voidedAt: { type: Date, default: null },
     createIdempotencyKey: { type: String, select: false },
     createRequestHash: { type: String, select: false },
 })
 
 InvoiceSchema.index({ merchant: 1, number: 1 }, { unique: true, name: 'merchant_1_number_1' });
+InvoiceSchema.index({ merchant: 1, createdAt: -1, _id: -1 }, { name: 'merchant_createdAt_id_desc' });
+InvoiceSchema.index({ merchant: 1, status: 1, issued: -1, _id: -1 }, { name: 'merchant_status_issued_id_desc' });
 InvoiceSchema.index(
     { merchant: 1, createIdempotencyKey: 1 },
     { unique: true, partialFilterExpression: { createIdempotencyKey: { $type: 'string' } }, name: 'merchant_1_createIdempotencyKey_1' }
@@ -118,6 +129,7 @@ InvoiceSchema.methods.toJSON = function () {
     return _.pick(invoiceObject, [
         '_id', 'number', 'customer', 'issued', 'due', 'items', 'subtotal', 'discount', 'tax', 'total',
         'currency', 'currencyPrecision', 'status', 'snapshot', 'issuedSnapshot', 'payment', 'createdAt', 'updatedAt',
+        'statusHistory', 'archivedAt', 'voidedAt',
     ]);
 }
 

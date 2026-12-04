@@ -2,7 +2,7 @@
 
 A current reference for the backend's runtime architecture, routes, security model, data shapes, and dependencies.
 
-This describes implemented source paths, not a runtime certification. Current known gaps and implementation status are tracked in [`app_improvements.md`](app_improvements.md); backend and mobile coordination work is documented in [`docs/BACKEND_CHANGE_PLAN.md`](docs/BACKEND_CHANGE_PLAN.md) and [`docs/CLIENT_INTEGRATION_GUIDE.md`](docs/CLIENT_INTEGRATION_GUIDE.md). Source now implements tenant-scoped invoice numbering, ownership checks, server accounting/snapshots, create/send idempotency, and delivery records. Apply the item-price conversion and invoice index migrations before rollout. Invoice listing is unbounded and refresh tokens are not rotated.
+This describes implemented source paths, not a runtime certification. Current known gaps and implementation status are tracked in [`app_improvements.md`](app_improvements.md); backend and mobile coordination work is documented in [`docs/BACKEND_CHANGE_PLAN.md`](docs/BACKEND_CHANGE_PLAN.md) and [`docs/CLIENT_INTEGRATION_GUIDE.md`](docs/CLIENT_INTEGRATION_GUIDE.md). Source includes tenant-scoped invoice numbering, ownership checks, server accounting/snapshots, idempotency/delivery, lifecycle and paginated list APIs, refresh rotation, password reset, and email verification. Migration, deployment, and integration verification remain pending.
 
 ---
 
@@ -91,9 +91,11 @@ HTTP request
 |---|---|
 | Registration | Creates a merchant account and returns access and refresh tokens |
 | Login | Email and password login with brute-force protection |
-| Token refresh | Issues a new access token from a valid refresh token |
+| Token refresh | Rotates refresh tokens, detects reuse, and revokes the affected token family |
+| Password reset | Sends a generic response and uses one-time hashed reset tokens; reset revokes sessions |
+| Email verification | One-time hashed verification tokens; status is recorded but does not gate login |
 | Logout current | Revokes the current access token and refresh token session when present |
-| Logout all | Removes token entries from the user document; dedicated refresh-token documents are not explicitly marked revoked by this path |
+| Logout all | Removes user access tokens and revokes all dedicated refresh-token documents |
 | Token verify | Validates a token and returns the associated user payload |
 | Get profile | Returns the authenticated merchant profile |
 | Edit profile | Updates company, phone, address, and base_currency |
@@ -126,7 +128,9 @@ HTTP request
 | Create or update invoice | `POST /api/invoice/create` assigns the number; `PUT /api/invoice/:invoiceId` updates by ID and merchant. Legacy `POST /api/invoice/edit` requires an ID to update. |
 | Accounting | Server uses owned catalog prices, tax basis points, merchant currency, decimal-safe calculations, and string money values. First send freezes an issued snapshot. |
 | Idempotency | Create and send require `Idempotency-Key`; matching retries replay, mismatched payloads conflict. |
-| List all invoices | Returns all invoices for the merchant without pagination; the repository requests the associated payment when one exists |
+| List invoices | Bounded pagination, search/status/date filters, allow-listed sorting, and compact related summaries |
+| Invoice detail | `GET /api/invoice/:invoiceId` returns a full tenant-scoped invoice and snapshots |
+| Lifecycle | Draft/issued/paid/void/archived transitions; delete archives, with history retained |
 | Invoice statistics | Totals and outstanding amounts |
 | Send invoice by email | Generates PDF from issued snapshot, records delivery state, and reports sent only after provider recipient acceptance |
 | Delivery history | `GET /api/invoice/:invoiceId/delivery` returns recent account-scoped attempts |
@@ -254,7 +258,7 @@ Protected endpoints accept the access token through `x-auth`, `Authorization: Be
 
 ### Uniform response envelope
 
-Responses include `success`, `message`, `data` when present, `statusCode`, and `meta` with a timestamp and correlation ID. Error responses also include `errors` when validation or downstream failures provide details.
+Responses include `success`, `message`, `data` when present, `statusCode`, and `meta` with timestamp/correlation ID. Errors also include a stable `code`; responses echo `X-Correlation-ID` and include `X-API-Version: 1`.
 
 ---
 
@@ -263,7 +267,9 @@ Responses include `success`, `message`, `data` when present, `statusCode`, and `
 ```
 POST /api/user/register -> accessToken + refreshToken
 POST /api/user/login    -> accessToken + refreshToken
-POST /api/user/refresh  -> new accessToken
+POST /api/user/refresh  -> rotated accessToken + refreshToken
+POST /api/user/password-reset/request|confirm
+POST /api/user/email-verification/request|confirm
 ```
 
 Tokens are returned in the JSON body and also written to `x-auth` and `x-refresh-token` headers. The controller also sets `accessToken` and `refreshToken` httpOnly cookies for browser clients when cookie auth is enabled.
@@ -280,7 +286,7 @@ Refresh token extraction order is:
 2. Request body `refreshToken`
 3. `x-refresh-token` header
 
-Access tokens are persisted in the `User.tokens` array for backward-compatible auth checks. Refresh tokens are stored in the dedicated `refresh_tokens` collection and are also mirrored into the user document during the migration period. Current-session logout removes the supplied access token and marks the supplied refresh-token document revoked. Refresh currently issues a new access token but does not rotate the refresh token or detect reuse. Logout-all removes the user's token entries; it does not explicitly mark all dedicated refresh-token documents revoked, though refresh also checks for the token in the user document.
+Access tokens are persisted in `User.tokens` for backward-compatible auth checks. New refresh tokens are stored as hashes in `refresh_tokens` and are not mirrored into user documents. Refresh rotates the token and detects reuse by family; legacy raw token records are supported until the auth-token migration is applied. Current logout and logout-all revoke refresh records. Password reset also revokes sessions.
 
 The default inactivity timeout is 30 minutes. After that, authenticated requests are rejected even if the JWT is still valid.
 
@@ -376,7 +382,7 @@ The config file also defines upload limits, but no active upload route exists ye
 | `subtotal` / `discount` / `tax` / `total` | Decimal128 | Server-calculated and returned as decimal strings |
 | `currency` / `currencyPrecision` | String / Number | Merchant currency and supported minor-unit precision |
 | `snapshot` / `issuedSnapshot` | Mixed | Draft snapshot and frozen first-send snapshot used for export |
-| `status` | String | draft, issued, paid, void, archived |
+| `status` | String | draft, issued, paid, void, archived; partial payment is unsupported |
 | `payment` | Virtual relationship | Populated from `Payment.invoice`; the earlier stored-field/virtual name conflict has been removed in source. |
 
 ### Payment
@@ -401,7 +407,9 @@ The config file also defines upload limits, but no active upload route exists ye
 | Field | Type | Notes |
 |---|---|---|
 | `userId` | ObjectId | Ref to User |
-| `token` | String | Unique refresh token |
+| `tokenHash` | String | Unique SHA-256 hash for new sessions; legacy raw token field is migration-only |
+| `familyId` | String | Refresh-token family for reuse revocation |
+| `parentTokenHash` / `replacedByHash` | String | Rotation chain references |
 | `expiresAt` | Date | TTL expiration |
 | `revoked` | Boolean | Revocation flag |
 | `deviceInfo` | String | Optional session metadata |
@@ -476,10 +484,10 @@ Required environment variables: `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` 
 | `error` | Exceptions and failed operations |
 | `warn` | 404s and suspicious or non-critical issues |
 | `info` | Service-level operations and startup events |
-| `http` | HTTP request logging through Morgan |
+| `http` | Sanitized request completion logging |
 | `debug` | Diagnostic details |
 
-The app uses Morgan for request logs and Winston for application logging. Request context also carries correlation IDs into the response envelope.
+The app uses Winston for request and application logs. Request logs omit IP addresses, user agents, query strings, bodies, and error messages; selected metadata keys are redacted. Request context carries correlation IDs into response metadata.
 
 ---
 

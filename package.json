@@ -9,6 +9,8 @@
     "migrate:invoice-number-indexes": "node scripts/migrateInvoiceNumberIndexes.js",
     "migrate:invoice-reliability-indexes": "node scripts/migrateInvoiceReliabilityIndexes.js",
     "migrate:item-prices-decimal128": "node scripts/migrateItemPricesToDecimal128.js",
+    "migrate:auth-token-storage": "node scripts/migrateAuthTokenStorage.js",
+    "audit:invoice-migration-readiness": "node scripts/auditInvoiceMigrationReadiness.js",
     "test": "jest --runInBand",
     "test:watch": "jest --watch"
   },

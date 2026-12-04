@@ -12,6 +12,7 @@ const IdempotencyService = require('../services/idempotencyService');
 
 // Middlewares
 const { authenticate } = require('../middlewares/authenticate');
+const { invoiceSendRateLimiter } = require('../middlewares/rateLimiter');
 const validate = require('../middlewares/validate');
 const asyncHandler = require('../helpers/asyncHandler');
 
@@ -23,6 +24,8 @@ const {
   invoiceIdSchema,
   sendSchema,
   idempotencyKeySchema,
+  listQuerySchema,
+  statusTransitionSchema,
 } = require('../validations/invoiceValidations');
 
 // Response helpers
@@ -132,7 +135,7 @@ router.put('/:invoiceId', authenticate, validate(invoiceIdSchema, 'params'), val
     req.params.invoiceId
   );
   if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+    return sendError(res, result.message, result.statusCode, result.errors);
   }
   return sendSuccess(res, result.data, result.message);
 }));
@@ -189,6 +192,8 @@ router.put('/:invoiceId', authenticate, validate(invoiceIdSchema, 'params'), val
  *         $ref: '#/components/responses/ServerError'
  */
 router.post('/edit', authenticate, validate(editSchema), asyncHandler(async (req, res) => {
+  res.setHeader('Deprecation', 'true');
+  res.setHeader('Link', '</api/invoice/create>; rel="successor-version"');
   if (req.body.number && !req.body.invoiceId) {
     return sendError(
       res,
@@ -226,10 +231,35 @@ router.post('/edit', authenticate, validate(editSchema), asyncHandler(async (req
  *   get:
  *     tags:
  *       - Invoices
- *     summary: Get all invoices
- *     description: Returns all invoices for the authenticated merchant.
+ *     summary: List invoices
+ *     description: Bounded, merchant-scoped invoice list with compact related data and pagination metadata.
  *     security:
  *       - bearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: limit
+ *         schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
+ *       - in: query
+ *         name: skip
+ *         schema: { type: integer, minimum: 0, maximum: 10000, default: 0 }
+ *       - in: query
+ *         name: search
+ *         schema: { type: string, maxLength: 100 }
+ *       - in: query
+ *         name: status
+ *         schema: { type: string, enum: [draft, issued, paid, void, archived] }
+ *       - in: query
+ *         name: startDate
+ *         schema: { type: string, format: date-time }
+ *       - in: query
+ *         name: endDate
+ *         schema: { type: string, format: date-time }
+ *       - in: query
+ *         name: sortBy
+ *         schema: { type: string, enum: [createdAt, issued, due, number, total] }
+ *       - in: query
+ *         name: sortOrder
+ *         schema: { type: string, enum: [asc, desc] }
  *     responses:
  *       200:
  *         description: Invoices retrieved successfully
@@ -241,22 +271,21 @@ router.post('/edit', authenticate, validate(editSchema), asyncHandler(async (req
  *                 - type: object
  *                   properties:
  *                     data:
- *                       type: array
- *                       items:
- *                         $ref: '#/components/schemas/Invoice'
+ *                       type: object
+ *                       properties:
+ *                         invoices:
+ *                           type: array
+ *                           items: { $ref: '#/components/schemas/Invoice' }
+ *                         pagination:
+ *                           type: object
  *       401:
  *         $ref: '#/components/responses/UnauthorizedError'
  *       500:
  *         $ref: '#/components/responses/ServerError'
  */
-router.get('/all', authenticate, asyncHandler(async (req, res) => {
-  const result = await InvoiceService.getAll(req.user._id);
-
-  if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
-  }
-
-  sendSuccess(res, result.data, result.message);
+router.get('/all', authenticate, validate(listQuerySchema, 'query'), asyncHandler(async (req, res) => {
+  const result = await InvoiceService.getAll(req.user._id, req.query);
+  return sendServiceResponse(res, result);
 }));
 
 /**
@@ -282,6 +311,85 @@ router.get('/all', authenticate, asyncHandler(async (req, res) => {
  */
 router.get('/:invoiceId/delivery', authenticate, validate(invoiceIdSchema, 'params'), asyncHandler(async (req, res) => {
   const result = await InvoiceService.getDeliveryStatus(req.params.invoiceId, req.user._id);
+  return sendServiceResponse(res, result);
+}));
+
+router.get('/statistics', authenticate, asyncHandler(async (req, res) => {
+  const result = await InvoiceService.getStatistics(req.user._id);
+  return sendServiceResponse(res, result);
+}));
+
+/**
+ * @swagger
+ * /api/invoice/{invoiceId}:
+ *   get:
+ *     tags: [Invoices]
+ *     summary: Get invoice detail
+ *     description: Returns a full tenant-scoped invoice and its stored snapshots.
+ *     security: [{ bearerAuth: [] }]
+ *     parameters:
+ *       - in: path
+ *         name: invoiceId
+ *         required: true
+ *         schema: { type: string, pattern: '^[0-9a-fA-F]{24}$' }
+ *     responses:
+ *       200: { description: Invoice detail }
+ *       404: { description: Invoice not found }
+ */
+router.get('/:invoiceId', authenticate, validate(invoiceIdSchema, 'params'), asyncHandler(async (req, res) => {
+  const result = await InvoiceService.getById(req.params.invoiceId, req.user._id);
+  return sendServiceResponse(res, result);
+}));
+
+/**
+ * @swagger
+ * /api/invoice/{invoiceId}/status:
+ *   patch:
+ *     tags: [Invoices]
+ *     summary: Void or archive an invoice
+ *     security: [{ bearerAuth: [] }]
+ *     parameters:
+ *       - in: path
+ *         name: invoiceId
+ *         required: true
+ *         schema: { type: string, pattern: '^[0-9a-fA-F]{24}$' }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema: { $ref: '#/components/schemas/InvoiceStatusRequest' }
+ *     responses:
+ *       200: { description: Status transition recorded }
+ *       409: { description: Transition not allowed }
+ */
+router.patch('/:invoiceId/status', authenticate, validate(invoiceIdSchema, 'params'), validate(statusTransitionSchema), asyncHandler(async (req, res) => {
+  const result = await InvoiceService.transitionStatus(
+    req.params.invoiceId, req.user._id, req.user._id, req.body.status, req.body.reason
+  );
+  return sendServiceResponse(res, result);
+}));
+
+/**
+ * @swagger
+ * /api/invoice/{invoiceId}:
+ *   delete:
+ *     tags: [Invoices]
+ *     summary: Archive an invoice
+ *     description: Soft archives the invoice. Invoice data is retained for accounting history.
+ *     security: [{ bearerAuth: [] }]
+ *     parameters:
+ *       - in: path
+ *         name: invoiceId
+ *         required: true
+ *         schema: { type: string, pattern: '^[0-9a-fA-F]{24}$' }
+ *     responses:
+ *       200: { description: Invoice archived }
+ *       409: { description: Transition not allowed }
+ */
+router.delete('/:invoiceId', authenticate, validate(invoiceIdSchema, 'params'), asyncHandler(async (req, res) => {
+  const result = await InvoiceService.transitionStatus(
+    req.params.invoiceId, req.user._id, req.user._id, 'archived', 'Archived by account owner'
+  );
   return sendServiceResponse(res, result);
 }));
 
@@ -329,7 +437,7 @@ router.get('/:invoiceId/delivery', authenticate, validate(invoiceIdSchema, 'para
  *       500:
  *         $ref: '#/components/responses/ServerError'
  */
-router.post('/send', authenticate, validate(sendSchema), asyncHandler(async (req, res) => {
+router.post('/send', authenticate, invoiceSendRateLimiter, validate(sendSchema), asyncHandler(async (req, res) => {
   const key = readIdempotencyKey(req, res);
   if (!key) return;
   const payload = { payment: req.body.payment };
@@ -377,14 +485,4 @@ router.post('/send', authenticate, validate(sendSchema), asyncHandler(async (req
  *       500:
  *         $ref: '#/components/responses/ServerError'
  */
-router.get('/statistics', authenticate, asyncHandler(async (req, res) => {
-  const result = await InvoiceService.getStatistics(req.user._id);
-
-  if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
-  }
-
-  sendSuccess(res, result.data, result.message);
-}));
-
 module.exports = router;

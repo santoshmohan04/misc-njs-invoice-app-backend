@@ -9,6 +9,10 @@ const {
   apiRateLimiter,
   authRateLimiter,
   userRateLimiter,
+  registrationRateLimiter,
+  refreshRateLimiter,
+  recoveryRateLimiter,
+  invoiceSendRateLimiter,
   authRateLimitOptions,
 } = require('../config/security');
 
@@ -28,5 +32,9 @@ module.exports = {
   loginRateLimiter,
   apiRateLimiter,
   userRateLimiter,
+  registrationRateLimiter,
+  refreshRateLimiter,
+  recoveryRateLimiter,
+  invoiceSendRateLimiter,
   RATE_LIMIT_CONFIG,
 };
