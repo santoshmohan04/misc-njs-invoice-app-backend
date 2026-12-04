@@ -6,10 +6,13 @@
 const invoiceRepository = require('../repositories/invoiceRepository');
 const customerRepository = require('../repositories/customerRepository');
 const { Item } = require('../../models/item');
+const { User } = require('../../models/user');
 const { createSuccessResponse, createErrorResponse } = require('../helpers/responseHelper');
 const Logger = require('../utils/logger');
 const storage = require('../config/storage');
 const AuditService = require('./auditService');
+const IdempotencyService = require('./idempotencyService');
+const { calculateInvoice, toDecimal128, formatCurrency } = require('../utils/money');
 
 class InvoiceService {
   /**
@@ -18,7 +21,7 @@ class InvoiceService {
    * @param {string} merchantId - Merchant ID
    * @returns {Promise<Object>} Invoice result
    */
-  static async createOrUpdate(invoiceData, merchantId, invoiceId = null) {
+  static async createOrUpdate(invoiceData, merchantId, invoiceId = null, idempotencyKey = null) {
     try {
       Logger.info('Invoice create/update attempt', { merchantId, invoiceId });
 
@@ -26,22 +29,81 @@ class InvoiceService {
         return createErrorResponse('Authenticated merchant is required', 401);
       }
 
-      const customer = await customerRepository.findOne({
-        _id: invoiceData.customer,
-        merchant: merchantId,
-      });
+      if (!invoiceId && idempotencyKey) {
+        const existingByKey = await invoiceRepository.findByCreateIdempotencyKey(merchantId, idempotencyKey);
+        if (existingByKey) {
+          if (existingByKey.createRequestHash !== IdempotencyService.hashRequest(invoiceData)) {
+            return createErrorResponse('Idempotency key was already used with a different invoice request', 409);
+          }
+          return createSuccessResponse({ invoice: existingByKey.toJSON() }, 'Invoice created successfully', 201);
+        }
+      }
+
+      const [customer, merchant] = await Promise.all([
+        customerRepository.findOne({ _id: invoiceData.customer, merchant: merchantId }),
+        User.findById(merchantId).select('base_currency'),
+      ]);
       if (!customer) {
         return createErrorResponse('Customer not found', 404);
       }
+      if (!merchant) return createErrorResponse('Merchant not found', 404);
 
       const itemIds = [...new Set((invoiceData.items || []).map((line) => String(line.item)))];
       const ownedItems = await Item.find({
         _id: { $in: itemIds },
         merchant: merchantId,
-      }).select('_id');
+      }).select('_id name description price taxRateBps');
       if (ownedItems.length !== itemIds.length) {
         return createErrorResponse('One or more items were not found', 404);
       }
+
+      const itemsById = new Map(ownedItems.map((item) => [String(item._id), item]));
+      const lines = invoiceData.items.map((line) => ({
+        item: itemsById.get(String(line.item)),
+        quantity: line.quantity,
+      }));
+      const currency = String(merchant.base_currency || '').trim().toUpperCase();
+      const accounting = calculateInvoice({ lines, discount: invoiceData.discount || '0', currency });
+      const snapshot = {
+        version: 1,
+        invoiceNumber: null,
+        currency: accounting.currency,
+        currencyPrecision: accounting.currencyPrecision,
+        customer: {
+          id: String(customer._id),
+          name: customer.name,
+          company: customer.company || '',
+          email: customer.email,
+          phone: customer.phone,
+          addresses: customer.addresses || [],
+        },
+        items: accounting.lines,
+        totals: accounting.totals,
+      };
+      const persistedItems = accounting.lines.map((line) => ({
+        item: itemsById.get(line.itemId)._id,
+        quantity: line.quantity,
+        unitPrice: toDecimal128(line.unitPrice),
+        subtotal: toDecimal128(line.subtotal),
+        discount: toDecimal128(line.discount),
+        taxableAmount: toDecimal128(line.taxableAmount),
+        taxRateBps: line.taxRateBps,
+        taxAmount: toDecimal128(line.taxAmount),
+        descriptionSnapshot: line.description,
+      }));
+      const calculatedFields = {
+        customer: customer._id,
+        issued: invoiceData.issued,
+        due: invoiceData.due,
+        items: persistedItems,
+        subtotal: toDecimal128(accounting.totals.subtotal),
+        discount: toDecimal128(accounting.totals.discount),
+        tax: toDecimal128(accounting.totals.tax),
+        total: toDecimal128(accounting.totals.total),
+        currency: accounting.currency,
+        currencyPrecision: accounting.currencyPrecision,
+        snapshot,
+      };
 
       let invoice;
       let action;
@@ -50,11 +112,18 @@ class InvoiceService {
         if (!existingInvoice) {
           return createErrorResponse('Invoice not found', 404);
         }
+        if (existingInvoice.status !== 'draft' || existingInvoice.issuedSnapshot) {
+          return createErrorResponse('Issued invoices cannot be edited', 409);
+        }
         if (String(existingInvoice.customer) !== String(invoiceData.customer)) {
           return createErrorResponse('Customer cannot be changed on an existing invoice', 400);
         }
 
-        invoice = await invoiceRepository.updateForMerchant(invoiceId, merchantId, invoiceData);
+        snapshot.invoiceNumber = existingInvoice.number;
+        invoice = await invoiceRepository.updateForMerchant(invoiceId, merchantId, {
+          ...calculatedFields,
+          snapshot: { ...snapshot },
+        });
         action = 'invoice.update';
       } else {
         // The counter is atomic per merchant. Unique-index collisions with
@@ -62,20 +131,27 @@ class InvoiceService {
         // never reused, so gaps are expected after failed inserts.
         for (let attempt = 0; attempt < 10; attempt += 1) {
           const number = await invoiceRepository.allocateNextNumber(merchantId);
+          snapshot.invoiceNumber = number;
           try {
             invoice = await invoiceRepository.createForMerchant({
-              customer: invoiceData.customer,
-              issued: invoiceData.issued,
-              due: invoiceData.due,
-              items: invoiceData.items,
-              subtotal: invoiceData.subtotal,
-              discount: invoiceData.discount,
-              total: invoiceData.total,
+              ...calculatedFields,
+              snapshot: { ...snapshot },
               merchant: merchantId,
               number,
+              createIdempotencyKey: idempotencyKey || undefined,
+              createRequestHash: idempotencyKey ? IdempotencyService.hashRequest(invoiceData) : undefined,
             });
             break;
           } catch (error) {
+            if (error.code === 11000 && idempotencyKey) {
+              const existingByKey = await invoiceRepository.findByCreateIdempotencyKey(merchantId, idempotencyKey);
+              if (existingByKey) {
+                if (existingByKey.createRequestHash !== IdempotencyService.hashRequest(invoiceData)) {
+                  return createErrorResponse('Idempotency key was already used with a different invoice request', 409);
+                }
+                return createSuccessResponse({ invoice: existingByKey.toJSON() }, 'Invoice created successfully', 201);
+              }
+            }
             if (error.code !== 11000 || attempt === 9) {
               throw error;
             }
@@ -84,7 +160,7 @@ class InvoiceService {
         if (!invoice) {
           throw new Error('Unable to create invoice after number allocation retries');
         }
-        await customerRepository.incrementInvoiceCount(invoiceData.customer, invoiceData.total);
+        await customerRepository.incrementInvoiceCount(invoiceData.customer, Number(accounting.totals.total));
         action = 'invoice.create';
       }
 
@@ -96,7 +172,12 @@ class InvoiceService {
         metadata: { number: invoice.number, customer: invoiceData.customer },
       });
 
-      return createSuccessResponse({ invoice }, invoiceId ? 'Invoice updated successfully' : 'Invoice created successfully');
+      const result = createSuccessResponse(
+        { invoice: invoice.toJSON() },
+        invoiceId ? 'Invoice updated successfully' : 'Invoice created successfully',
+        invoiceId ? 200 : 201
+      );
+      return result;
 
     } catch (error) {
       Logger.error('Invoice create/update failed', {
@@ -104,7 +185,7 @@ class InvoiceService {
         merchantId,
         invoiceId,
       });
-      return createErrorResponse('Invoice update failed', 400);
+      return createErrorResponse('Invoice save failed', 400);
     }
   }
 
@@ -166,38 +247,61 @@ class InvoiceService {
         return createErrorResponse('Payment not found', 404);
       }
 
-      // Generate PDF using pdf-invoice library
-      const pdfInvoice = require('pdf-invoice');
+      const snapshot = invoice.issuedSnapshot || invoice.snapshot || this.createLegacySnapshot(invoice);
+
+      // Generate exports from the frozen invoice snapshot rather than live catalogue data.
+      const PDFDocument = require('pdfkit');
       const fs = require('fs');
-
-      const document = pdfInvoice({
-        company: {
-          phone: user.phone,
-          email: user.email,
-          address: user.address,
-          name: user.name,
-        },
-        customer: {
-          name: invoice.customer.name,
-          email: invoice.customer.email,
-        },
-        items: invoice.items.map((item) => ({
-          amount: item.subtotal,
-          name: item.item.name,
-          description: item.item.description,
-          quantity: item.quantity,
-        })),
-      });
-
-      // Generate and save PDF
-      document.generate();
       const outputPath = await storage.createTempPdfPath('invoice');
       const writeStream = fs.createWriteStream(outputPath);
+      const document = new PDFDocument({ size: 'A4', margin: 48 });
+      document.pipe(writeStream);
+
+      const precision = snapshot.currencyPrecision;
+      const money = (value) => formatCurrency(value, snapshot.currency, precision);
+      document.fontSize(20).text(user.company || user.name, { continued: false });
+      document.fontSize(10).text(user.address || '').text(user.phone || '').text(user.email || '');
+      document.moveDown();
+      document.fontSize(18).text(`Invoice ${snapshot.invoiceNumber || invoice.number}`);
+      document.fontSize(10)
+        .text(`Issued: ${new Date(invoice.issued).toISOString().slice(0, 10)}`)
+        .text(`Due: ${new Date(invoice.due).toISOString().slice(0, 10)}`)
+        .text(`Currency: ${snapshot.currency}`);
+      document.moveDown();
+      document.fontSize(12).text('Bill to');
+      document.fontSize(10)
+        .text(snapshot.customer.name)
+        .text(snapshot.customer.company || '')
+        .text(snapshot.customer.email)
+        .text((snapshot.customer.addresses || []).join(', '));
+      document.moveDown();
+      document.fontSize(10).text('Item', 48, document.y, { width: 215, continued: false });
+      const headingY = document.y - 12;
+      document.text('Qty', 265, headingY, { width: 40, align: 'right' });
+      document.text('Unit price', 310, headingY, { width: 75, align: 'right' });
+      document.text('Tax', 390, headingY, { width: 55, align: 'right' });
+      document.text('Total', 450, headingY, { width: 95, align: 'right' });
+      document.moveDown(0.5);
+      for (const line of snapshot.items) {
+        if (document.y > 700) document.addPage();
+        const rowY = document.y;
+        document.text(`${line.name}${line.description ? ` - ${line.description}` : ''}`, 48, rowY, { width: 210 });
+        document.text(String(line.quantity), 265, rowY, { width: 40, align: 'right' });
+        document.text(money(line.unitPrice), 310, rowY, { width: 75, align: 'right' });
+        document.text(money(line.taxAmount), 390, rowY, { width: 55, align: 'right' });
+        document.text(money(line.total), 450, rowY, { width: 95, align: 'right' });
+        document.moveDown(0.8);
+      }
+      document.moveDown();
+      document.text(`Subtotal: ${money(snapshot.totals.subtotal)}`, { align: 'right' });
+      document.text(`Discount: ${money(snapshot.totals.discount)}`, { align: 'right' });
+      document.text(`Tax: ${money(snapshot.totals.tax)}`, { align: 'right' });
+      document.fontSize(13).text(`Total: ${money(snapshot.totals.total)}`, { align: 'right' });
 
       await new Promise((resolve, reject) => {
-        document.pdfkitDoc.pipe(writeStream);
         writeStream.on('finish', resolve);
         writeStream.on('error', reject);
+        document.end();
       });
 
       Logger.info('PDF generated successfully', { paymentId, outputPath });
@@ -210,63 +314,271 @@ class InvoiceService {
     }
   }
 
-  /**
-   * Send invoice via email
-   * @param {string} paymentId - Payment ID
-   * @param {Object} user - Merchant user object
-   * @param {string} baseUrl - Base URL for payment link
-   * @returns {Promise<Object>} Email sending result
-   */
-  static async sendByEmail(paymentId, user, baseUrl) {
-    try {
-      Logger.info('Email sending attempt', { paymentId, userId: user._id });
+  static createLegacySnapshot(invoice) {
+    return {
+      version: 1,
+      invoiceNumber: invoice.number,
+      currency: invoice.currency || 'USD',
+      currencyPrecision: invoice.currencyPrecision || 2,
+      customer: {
+        id: String(invoice.customer._id),
+        name: invoice.customer.name,
+        company: invoice.customer.company || '',
+        email: invoice.customer.email,
+        phone: invoice.customer.phone,
+        addresses: invoice.customer.addresses || [],
+      },
+      items: invoice.items.map((line) => ({
+        itemId: String(line.item._id),
+        name: line.item.name,
+        description: line.item.description || '',
+        quantity: line.quantity,
+        unitPrice: String(line.unitPrice || line.subtotal || '0'),
+        subtotal: String(line.subtotal || '0'),
+        discount: String(line.discount || '0'),
+        taxableAmount: String(line.taxableAmount || line.subtotal || '0'),
+        taxRateBps: line.taxRateBps || 0,
+        taxAmount: String(line.taxAmount || '0'),
+        total: String(line.total || line.subtotal || '0'),
+      })),
+      totals: {
+        subtotal: String(invoice.subtotal || '0'),
+        discount: String(invoice.discount || '0'),
+        taxableSubtotal: String(invoice.subtotal || '0'),
+        tax: String(invoice.tax || '0'),
+        total: String(invoice.total || '0'),
+      },
+    };
+  }
 
-      // Generate PDF first
-      const pdfResult = await this.generatePdf(paymentId, user);
-      if (!pdfResult.success) {
-        return pdfResult;
+  static deliveryDto(delivery) {
+    if (!delivery) return null;
+    return {
+      id: String(delivery._id),
+      invoiceId: String(delivery.invoiceId),
+      status: delivery.status,
+      attemptCount: delivery.attemptCount,
+      providerMessageId: delivery.providerMessageId || null,
+      acceptedAt: delivery.acceptedAt || null,
+      errorCode: delivery.lastErrorCode || null,
+      createdAt: delivery.createdAt,
+      updatedAt: delivery.updatedAt,
+    };
+  }
+
+  static async getDeliveryStatus(invoiceId, merchantId) {
+    try {
+      const deliveries = await invoiceRepository.findDeliveryStatus(invoiceId, merchantId);
+      if (deliveries === null) return createErrorResponse('Invoice not found', 404);
+      return createSuccessResponse({ deliveries: deliveries.map((delivery) => this.deliveryDto(delivery)) });
+    } catch (error) {
+      Logger.error('Invoice delivery status lookup failed', { error: error.message, invoiceId, merchantId });
+      return createErrorResponse('Failed to retrieve invoice delivery status', 500);
+    }
+  }
+
+  static async sendByEmail(paymentId, user, idempotencyKey) {
+    let pdfPath = null;
+    let delivery = null;
+    let providerAccepted = false;
+    try {
+      const merchantId = user._id;
+      const invoice = await invoiceRepository.findForPdfGeneration(paymentId, merchantId);
+      if (!invoice) return createErrorResponse('Payment not found', 404);
+
+      delivery = await invoiceRepository.findDeliveryByKey(merchantId, idempotencyKey);
+      if (delivery) {
+        if (String(delivery.invoiceId) !== String(invoice._id) || String(delivery.paymentId) !== String(paymentId)) {
+          return createErrorResponse('Idempotency key was already used for another delivery', 409);
+        }
+        if (delivery.status === 'sent') {
+          return createSuccessResponse({ delivery: this.deliveryDto(delivery) }, 'Invoice email accepted by provider');
+        }
+        if (delivery.status === 'failed') {
+          return createErrorResponse('This delivery attempt failed; use a new idempotency key for an intentional retry', 502, {
+            code: delivery.lastErrorCode || 'DELIVERY_FAILED',
+            retryableWithSameKey: false,
+          });
+        }
+        return createErrorResponse('Delivery is already in progress; check its status before retrying', 409, {
+          code: 'DELIVERY_IN_PROGRESS',
+          delivery: this.deliveryDto(delivery),
+        });
       }
 
-      const invoice = await invoiceRepository.findForPdfGeneration(paymentId, user._id);
-      const fullUrl = `${baseUrl}/payment/id/${paymentId}`;
+      const activeDelivery = await invoiceRepository.findActiveDelivery(invoice._id, merchantId);
+      if (activeDelivery) {
+        return createErrorResponse('Another delivery attempt is still unresolved for this invoice', 409, {
+          code: 'DELIVERY_ALREADY_ACTIVE',
+          delivery: this.deliveryDto(activeDelivery),
+        });
+      }
 
-      // Configure email transporter
-      const nodemailer = require('nodemailer');
-      const config = require('../config/config');
+      try {
+        delivery = await invoiceRepository.createDelivery({
+          invoiceId: invoice._id,
+          paymentId,
+          merchantId,
+          idempotencyKey,
+          status: 'queued',
+          activeInvoiceKey: String(invoice._id),
+        });
+      } catch (error) {
+        if (error.code !== 11000) throw error;
+        delivery = await invoiceRepository.findDeliveryByKey(merchantId, idempotencyKey);
+        if (!delivery) delivery = await invoiceRepository.findActiveDelivery(invoice._id, merchantId);
+        return createErrorResponse('Delivery is already in progress; check its status before retrying', 409, {
+          code: 'DELIVERY_ALREADY_ACTIVE',
+          delivery: this.deliveryDto(delivery),
+        });
+      }
 
-      const transporter = nodemailer.createTransporter({
-        service: config.email.service,
-        auth: {
-          user: config.email.user,
-          pass: config.email.pass,
-        },
+      try {
+        await AuditService.logDurably({
+          actorId: merchantId,
+          action: 'invoice.delivery.queued',
+          entityType: 'invoice_delivery',
+          entityId: delivery._id.toString(),
+          metadata: { invoiceId: invoice._id.toString(), status: 'queued' },
+        });
+      } catch (auditError) {
+        await invoiceRepository.updateDelivery(delivery._id, merchantId, {
+          status: 'failed', lastErrorCode: 'AUDIT_PERSISTENCE_FAILED', lastErrorMessage: 'Could not record delivery audit',
+        });
+        return createErrorResponse('Delivery could not be safely started', 503, { code: 'AUDIT_PERSISTENCE_FAILED' });
+      }
+
+      delivery = await invoiceRepository.claimDelivery(delivery._id);
+      if (!delivery) return createErrorResponse('Delivery is already in progress', 409, { code: 'DELIVERY_IN_PROGRESS' });
+
+      await AuditService.logDurably({
+        actorId: merchantId,
+        action: 'invoice.delivery.attempted',
+        entityType: 'invoice_delivery',
+        entityId: delivery._id.toString(),
+        metadata: { invoiceId: invoice._id.toString(), status: 'sending', attemptCount: delivery.attemptCount },
       });
 
-      const mailOptions = {
+      const snapshot = invoice.issuedSnapshot || invoice.snapshot || this.createLegacySnapshot(invoice);
+      const frozenInvoice = invoice.issuedSnapshot
+        ? invoice
+        : await invoiceRepository.freezeIssuedSnapshot(invoice._id, merchantId, snapshot);
+      if (!frozenInvoice) {
+        delivery = await invoiceRepository.updateDelivery(delivery._id, merchantId, {
+          status: 'failed',
+          lastErrorCode: 'INVOICE_SNAPSHOT_CONFLICT',
+          lastErrorMessage: 'Invoice snapshot could not be frozen for delivery',
+        });
+        return createErrorResponse('Invoice could not be frozen for delivery', 409, { code: 'INVOICE_SNAPSHOT_CONFLICT' });
+      }
+
+      const pdfResult = await this.generatePdf(paymentId, user);
+      if (!pdfResult.success) {
+        delivery = await invoiceRepository.updateDelivery(delivery._id, merchantId, {
+          status: 'failed', lastErrorCode: 'PDF_GENERATION_FAILED', lastErrorMessage: 'Invoice PDF generation failed',
+        });
+        await AuditService.logDurably({
+          actorId: merchantId,
+          action: 'invoice.delivery.failed',
+          entityType: 'invoice_delivery',
+          entityId: delivery._id.toString(),
+          metadata: { invoiceId: invoice._id.toString(), status: 'failed', errorCode: 'PDF_GENERATION_FAILED' },
+        });
+        return createErrorResponse('Invoice PDF generation failed', 502, { code: 'PDF_GENERATION_FAILED', retryableWithSameKey: false });
+      }
+      pdfPath = pdfResult.data.pdfPath;
+
+      const nodemailer = require('nodemailer');
+      const config = require('../config/config');
+      const transporter = nodemailer.createTransport({
+        service: config.email.service,
+        auth: { user: config.email.user, pass: config.email.pass },
+      });
+      const baseUrl = String(config.security.frontendUrl).replace(/\/$/, '');
+      const recipient = snapshot.customer.email;
+      const mailResult = await transporter.sendMail({
         from: config.email.from,
-        to: invoice.customer.email,
+        to: recipient,
         subject: `Invoice number ${invoice.number}`,
-        text: `Pay your latest invoice here ${fullUrl}`,
-        attachments: [
-          {
-            filename: 'invoice.pdf',
-            path: pdfResult.data.pdfPath,
-            contentType: 'application/pdf',
-          },
-        ],
-      };
+        text: `Pay your invoice here ${baseUrl}/payment/id/${paymentId}`,
+        attachments: [{ filename: 'invoice.pdf', path: pdfPath, contentType: 'application/pdf' }],
+      });
+      const acceptedRecipients = (mailResult.accepted || []).map((address) => String(address).toLowerCase());
+      if (!acceptedRecipients.includes(String(recipient).toLowerCase())) {
+        const rejection = new Error('Provider did not accept the invoice recipient');
+        rejection.code = 'PROVIDER_REJECTED_RECIPIENT';
+        throw rejection;
+      }
+      providerAccepted = true;
 
-      await transporter.sendMail(mailOptions);
-
-      await storage.cleanupFile(pdfResult.data.pdfPath);
-
-      Logger.info('Invoice email sent successfully', { paymentId, customerEmail: invoice.customer.email });
-
-      return createSuccessResponse(null, 'Email sent successfully');
-
+      delivery = await invoiceRepository.updateDelivery(delivery._id, merchantId, {
+        status: 'sent', providerMessageId: mailResult.messageId || null, acceptedAt: new Date(),
+        lastErrorCode: null, lastErrorMessage: null,
+      });
+      await invoiceRepository.markIssued(invoice._id, merchantId);
+      try {
+        await AuditService.logDurably({
+          actorId: merchantId,
+          action: 'invoice.delivery.accepted',
+          entityType: 'invoice_delivery',
+          entityId: delivery._id.toString(),
+          metadata: { invoiceId: invoice._id.toString(), status: 'sent', providerMessageId: mailResult.messageId || null },
+        });
+      } catch (auditError) {
+        Logger.error('Invoice delivery acceptance audit failed', { deliveryId: delivery._id, error: auditError.message });
+      }
+      return createSuccessResponse({ delivery: this.deliveryDto(delivery) }, 'Invoice email accepted by provider');
     } catch (error) {
-      Logger.error('Email sending failed', { error: error.message, paymentId });
-      return createErrorResponse('Email sending failed', 500);
+      if (providerAccepted) {
+        Logger.error('Provider accepted invoice email but final state update failed', {
+          paymentId, deliveryId: delivery ? delivery._id : null, error: error.message,
+        });
+        return createErrorResponse('Provider accepted the email; delivery confirmation is pending', 503, {
+          code: 'DELIVERY_CONFIRMATION_PENDING', delivery: delivery ? this.deliveryDto(delivery) : null,
+        });
+      }
+
+      Logger.error('Invoice email sending failed', { error: error.message, paymentId, deliveryId: delivery ? delivery._id : null });
+      const errorCode = String(error.code || 'EMAIL_PROVIDER_ERROR').slice(0, 80);
+      if (delivery) {
+        const ambiguousCodes = new Set(['ETIMEDOUT', 'ESOCKET', 'ECONNECTION', 'ECONNRESET', 'EPIPE', 'ECONNABORTED']);
+        const outcomeUnknown = ambiguousCodes.has(errorCode);
+        const deliveryStatus = outcomeUnknown ? 'outcome_unknown' : 'failed';
+        delivery = await invoiceRepository.updateDelivery(delivery._id, user._id, {
+          status: deliveryStatus,
+          lastErrorCode: outcomeUnknown ? 'DELIVERY_OUTCOME_UNKNOWN' : errorCode,
+          lastErrorMessage: outcomeUnknown
+            ? 'Provider outcome is unknown; verify provider logs before retrying'
+            : 'Email provider failed to accept the invoice',
+        });
+        try {
+        if (delivery) {
+          await AuditService.logDurably({
+            actorId: user._id,
+            action: 'invoice.delivery.failed',
+            entityType: 'invoice_delivery',
+            entityId: delivery._id.toString(),
+            metadata: { invoiceId: delivery.invoiceId.toString(), status: deliveryStatus, errorCode },
+          });
+        }
+        } catch (auditError) {
+          Logger.error('Invoice delivery failure audit failed', { deliveryId: delivery._id, error: auditError.message });
+        }
+      }
+      if (['ETIMEDOUT', 'ESOCKET', 'ECONNECTION', 'ECONNRESET', 'EPIPE', 'ECONNABORTED'].includes(errorCode)) {
+        return createErrorResponse('Provider outcome is unknown; check delivery status before retrying', 503, {
+          code: 'DELIVERY_OUTCOME_UNKNOWN', retryableWithSameKey: false, manualConfirmationRequired: true,
+        });
+      }
+      return createErrorResponse('Invoice delivery failed', 502, { code: errorCode, retryableWithSameKey: false });
+    } finally {
+      if (pdfPath) {
+        try {
+          await storage.cleanupFile(pdfPath);
+        } catch (cleanupError) {
+          Logger.warn('Temporary invoice PDF cleanup failed', { error: cleanupError.message });
+        }
+      }
     }
   }
 }

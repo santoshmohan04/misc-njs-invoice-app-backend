@@ -8,6 +8,7 @@ const invoiceRepository = require('../repositories/invoiceRepository');
 const { createSuccessResponse, createErrorResponse } = require('../helpers/responseHelper');
 const Logger = require('../utils/logger');
 const AuditService = require('./auditService');
+const { getCurrencyPrecision, toMinorUnits } = require('../utils/money');
 
 class PaymentService {
   /**
@@ -39,8 +40,14 @@ class PaymentService {
       // Set merchant ID and status
       paymentData.merchant = merchantId;
       paymentData.status = paymentData.status || 'pending';
-      paymentData.amount = paymentData.amount || paymentData.amount_due || paymentData.amount_paid || invoice.total;
-      paymentData.amount_due = paymentData.amount_due || invoice.total;
+      const invoiceTotal = Number(invoice.total.toString());
+      if (paymentData.currency && String(paymentData.currency).toUpperCase() !== String(invoice.currency || 'USD').toUpperCase()) {
+        return createErrorResponse('Payment currency must match invoice currency', 400);
+      }
+      paymentData.currency = String(invoice.currency || paymentData.currency || 'USD').toUpperCase();
+      paymentData.amount = paymentData.amount ?? invoiceTotal;
+      paymentData.amount_due = invoiceTotal;
+      paymentData.amount_paid = paymentData.amount_paid ?? 0;
 
       const payment = await paymentRepository.create(paymentData);
 
@@ -200,9 +207,14 @@ class PaymentService {
       // Process payment with Stripe
       const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY);
 
+      const precision = getCurrencyPrecision(String(payment.currency || 'USD').toUpperCase());
+      const amountMinor = toMinorUnits(payment.amount, precision, 'payment amount');
+      if (amountMinor > BigInt(Number.MAX_SAFE_INTEGER)) {
+        return createErrorResponse('Payment amount exceeds the supported provider range', 400);
+      }
       const paymentIntent = await stripe.paymentIntents.create({
-        amount: Math.round(payment.amount * 100), // Convert to cents
-        currency: payment.currency || 'usd',
+        amount: Number(amountMinor),
+        currency: String(payment.currency || 'USD').toLowerCase(),
         payment_method: paymentMethod.id,
         confirmation_method: 'manual',
         confirm: true,

@@ -96,10 +96,14 @@ Returns server health status and basic information.
 - The tenant/account is the authenticated user's `_id` (`merchant`). `organizationId` is not currently used to scope invoice data.
 - Invoice numbers use the format `INV-000001` and increase monotonically per merchant. The sequence does not reset each year. The server response is canonical; client-supplied numbers are ignored.
 - Number allocation uses an atomic per-merchant counter and a unique `{ merchant, number }` index. Allocation and invoice insertion are separate writes, so a failed insert may leave a gap; a number is never reused. A unique-index collision is retried with a new sequence value.
-- Create is not yet idempotent. A timeout followed by a repeated create request may create a second invoice with a different number; retry-safe idempotency is deferred to a later backend step.
+- Create (`/invoice/create` and create-through-`/invoice/edit`) and send require an `Idempotency-Key` header containing 8–128 letters, digits, `.`, `_`, `:`, or `-`. Keys are scoped by tenant and operation. Matching completed requests replay the saved response; reuse with a different request conflicts; in-progress requests return 409. Generic idempotency records expire after 24 hours; do not intentionally recycle keys.
 - Create and update both check that the referenced customer and every item belong to the authenticated merchant. Update is scoped by both invoice ID and merchant. The customer identity, invoice number, merchant, and payment relationship cannot be changed by the update endpoint.
-- For compatibility, this release still requires line subtotal, subtotal, discount, and total fields. They are not yet recalculated server-side. Do not treat this as the final accounting contract.
+- Create/update totals are calculated server-side. Submit customer, issue/due dates, item IDs, quantities, and optional fixed amount `discount`. Catalog item `price` (decimal string or number; Decimal128 at rest) and `taxRateBps` (0–10000 basis points) are used; submitted subtotal/total values are ignored. The discount is allocated proportionally to lines, then line tax is rounded half-up to currency precision. Merchant `base_currency` determines currency and precision. Monetary values are returned as decimal strings alongside `currency` and `currencyPrecision`.
+- Draft snapshots capture customer/item details. First send freezes `issuedSnapshot`; PDF exports use that snapshot and issued invoices cannot be edited. Old records without snapshots use best-effort current reference data when sent.
+- `POST /invoice/send` requires its own idempotency key. It returns a delivery DTO; `GET /invoice/:invoiceId/delivery` retrieves account-scoped delivery history. States are `queued`, `sending`, `sent`, `failed`, and `outcome_unknown`. `sent` means the provider accepted the target recipient. Definite failures can be intentionally retried with a new key; an unknown outcome remains locked pending operator reconciliation.
 - Before deploying, run `npm run migrate:invoice-number-indexes` in dry-run mode, review its output and resolve any duplicate `{ merchant, number }` records, then run it with `-- --apply`. Back up the database first. The migration creates the new compound index, seeds counters from existing `INV-<digits>` numbers, and removes the legacy number indexes.
+- Also run `npm run migrate:invoice-reliability-indexes` in dry-run mode and inspect duplicate key groups before applying with `-- --apply`. This creates the invoice-create, idempotency, and delivery uniqueness/TTL indexes. Back up the database before either apply operation.
+- Run `npm run migrate:item-prices-decimal128` in dry-run mode, inspect invalid values and type counts, back up, then apply with `-- --apply`. Numeric conversion preserves representable decimal text but cannot restore precision lost in previously stored BSON doubles.
 
 Create request example:
 
@@ -109,15 +113,13 @@ Create request example:
   "issued": "2026-12-04T00:00:00.000Z",
   "due": "2027-01-03T00:00:00.000Z",
   "items": [
-    { "item": "64a1b2c3d4e5f6a7b8c9d0e3", "quantity": 2, "subtotal": 300 }
+    { "item": "64a1b2c3d4e5f6a7b8c9d0e3", "quantity": 2 }
   ],
-  "subtotal": 300,
-  "discount": 15,
-  "total": 285
+  "discount": "15.00"
 }
 ```
 
-The successful response contains `data.invoice.number` assigned by the server, for example `INV-000001`.
+Send `Idempotency-Key: <opaque-operation-key>` with the request. The successful response contains canonical `data.invoice.number`, calculated decimal-string totals, currency/precision, and snapshot. Item create/update may set `taxRateBps` as an integer.
 
 ### Payments
 - `POST /payment/create` - Create payment

@@ -8,6 +8,7 @@ const router = express.Router();
 
 // Services
 const InvoiceService = require('../services/invoiceService');
+const IdempotencyService = require('../services/idempotencyService');
 
 // Middlewares
 const { authenticate } = require('../middlewares/authenticate');
@@ -21,6 +22,7 @@ const {
   editSchema,
   invoiceIdSchema,
   sendSchema,
+  idempotencyKeySchema,
 } = require('../validations/invoiceValidations');
 
 // Response helpers
@@ -31,10 +33,22 @@ const getInvoiceData = (body) => ({
   issued: body.issued,
   due: body.due,
   items: body.items,
-  subtotal: body.subtotal,
   discount: body.discount,
-  total: body.total,
 });
+
+const readIdempotencyKey = (req, res) => {
+  const { error, value } = idempotencyKeySchema.validate(req.get('Idempotency-Key'));
+  if (error) {
+    sendError(res, 'A valid Idempotency-Key header is required', 400, { code: 'INVALID_IDEMPOTENCY_KEY' });
+    return null;
+  }
+  return value;
+};
+
+const sendServiceResponse = (res, result) => {
+  if (!result.success) return sendError(res, result.message, result.statusCode, result.errors);
+  return sendSuccess(res, result.data, result.message, result.statusCode);
+};
 
 /**
  * @swagger
@@ -42,9 +56,17 @@ const getInvoiceData = (body) => ({
  *   post:
  *     tags: [Invoices]
  *     summary: Create an invoice with a server-assigned number
- *     description: The tenant is the authenticated user's account. The number is allocated from that account's atomic sequence. Legacy client accounting fields are accepted for this migration release; the server checks customer/item ownership but does not yet recalculate those values.
+ *     description: The tenant is the authenticated user's account. The number is allocated from that account's atomic sequence. Totals are calculated server-side using catalog prices, tax rates, and a fixed invoice discount.
  *     security:
  *       - bearerAuth: []
+ *     parameters:
+ *       - in: header
+ *         name: Idempotency-Key
+ *         required: true
+ *         schema:
+ *           type: string
+ *           minLength: 8
+ *           maxLength: 128
  *     requestBody:
  *       required: true
  *       content:
@@ -62,11 +84,17 @@ const getInvoiceData = (body) => ({
  *         description: Customer or item not found within the account
  */
 router.post('/create', authenticate, validate(createSchema), asyncHandler(async (req, res) => {
-  const result = await InvoiceService.createOrUpdate(getInvoiceData(req.body), req.user._id);
-  if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
-  }
-  return sendSuccess(res, result.data, result.message, 201);
+  const key = readIdempotencyKey(req, res);
+  if (!key) return;
+  const invoiceData = getInvoiceData(req.body);
+  const result = await IdempotencyService.execute({
+    tenantId: req.user._id,
+    operation: 'invoice.create',
+    key,
+    payload: invoiceData,
+    handler: () => InvoiceService.createOrUpdate(invoiceData, req.user._id, null, key),
+  });
+  return sendServiceResponse(res, result);
 }));
 
 /**
@@ -169,17 +197,27 @@ router.post('/edit', authenticate, validate(editSchema), asyncHandler(async (req
     );
   }
 
-  const result = await InvoiceService.createOrUpdate(
-    getInvoiceData(req.body),
-    req.user._id,
-    req.body.invoiceId || null
-  );
-
-  if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+  const invoiceData = getInvoiceData(req.body);
+  const invoiceId = req.body.invoiceId || null;
+  if (!invoiceId) {
+    const key = readIdempotencyKey(req, res);
+    if (!key) return;
+    const result = await IdempotencyService.execute({
+      tenantId: req.user._id,
+      operation: 'invoice.create',
+      key,
+      payload: invoiceData,
+      handler: () => InvoiceService.createOrUpdate(invoiceData, req.user._id, null, key),
+    });
+    return sendServiceResponse(res, result);
   }
 
-  sendSuccess(res, result.data, result.message);
+  const result = await InvoiceService.createOrUpdate(
+    invoiceData,
+    req.user._id,
+    invoiceId
+  );
+  return sendServiceResponse(res, result);
 }));
 
 /**
@@ -223,6 +261,32 @@ router.get('/all', authenticate, asyncHandler(async (req, res) => {
 
 /**
  * @swagger
+ * /api/invoice/{invoiceId}/delivery:
+ *   get:
+ *     tags: [Invoices]
+ *     summary: Get invoice delivery attempts
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: invoiceId
+ *         required: true
+ *         schema:
+ *           type: string
+ *           pattern: '^[0-9a-fA-F]{24}$'
+ *     responses:
+ *       200:
+ *         description: Delivery attempts for this account-owned invoice
+ *       404:
+ *         description: Invoice not found
+ */
+router.get('/:invoiceId/delivery', authenticate, validate(invoiceIdSchema, 'params'), asyncHandler(async (req, res) => {
+  const result = await InvoiceService.getDeliveryStatus(req.params.invoiceId, req.user._id);
+  return sendServiceResponse(res, result);
+}));
+
+/**
+ * @swagger
  * /api/invoice/send:
  *   post:
  *     tags:
@@ -231,6 +295,14 @@ router.get('/all', authenticate, asyncHandler(async (req, res) => {
  *     description: Generates a PDF of the invoice and sends it to the customer's email address along with a payment link.
  *     security:
  *       - bearerAuth: []
+ *     parameters:
+ *       - in: header
+ *         name: Idempotency-Key
+ *         required: true
+ *         schema:
+ *           type: string
+ *           minLength: 8
+ *           maxLength: 128
  *     requestBody:
  *       required: true
  *       content:
@@ -258,17 +330,17 @@ router.get('/all', authenticate, asyncHandler(async (req, res) => {
  *         $ref: '#/components/responses/ServerError'
  */
 router.post('/send', authenticate, validate(sendSchema), asyncHandler(async (req, res) => {
-  const protocol = req.protocol;
-  const host = req.get('host');
-  const baseUrl = `${protocol}://${host}`;
-
-  const result = await InvoiceService.sendByEmail(req.body.payment, req.user, baseUrl);
-
-  if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
-  }
-
-  sendSuccess(res, result.data, result.message);
+  const key = readIdempotencyKey(req, res);
+  if (!key) return;
+  const payload = { payment: req.body.payment };
+  const result = await IdempotencyService.execute({
+    tenantId: req.user._id,
+    operation: 'invoice.send',
+    key,
+    payload,
+    handler: () => InvoiceService.sendByEmail(req.body.payment, req.user, key),
+  });
+  return sendServiceResponse(res, result);
 }));
 
 /**

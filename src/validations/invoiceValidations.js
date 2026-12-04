@@ -10,12 +10,15 @@ const invoiceFields = {
     Joi.object({
       item: Joi.string().pattern(objectIdPattern).message('Invalid ObjectId for item').required(),
       quantity: Joi.number().integer().min(0).max(1000000).required(),
-      subtotal: Joi.number().min(0).max(1000000000000).required(),
+      subtotal: Joi.alternatives().try(
+        Joi.number().min(0).max(1000000000000),
+        Joi.string().max(32).pattern(/^\d+(\.\d+)?$/)
+      ).optional(),
     }).unknown(false)
   ).min(1).max(200).required(),
-  subtotal: Joi.number().min(0).max(1000000000000).required(),
-  discount: Joi.number().min(0).max(1000000000000).required(),
-  total: Joi.number().min(0).max(1000000000000).required(),
+  subtotal: Joi.alternatives().try(Joi.number().min(0).max(1000000000000), Joi.string().max(32).pattern(/^\d+(\.\d+)?$/)).optional(),
+  discount: Joi.alternatives().try(Joi.number().min(0).max(1000000000000), Joi.string().max(32).pattern(/^\d+(\.\d+)?$/)).default('0'),
+  total: Joi.alternatives().try(Joi.number().min(0).max(1000000000000), Joi.string().max(32).pattern(/^\d+(\.\d+)?$/)).optional(),
 };
 
 // Legacy number/payment fields remain accepted during client migration, but
@@ -42,10 +45,17 @@ const sendSchema = Joi.object({
   payment: Joi.string().pattern(objectIdPattern).message('Invalid ObjectId for payment').required(),
 }).unknown(false);
 
+const idempotencyKeySchema = Joi.string()
+  .trim()
+  .min(8)
+  .max(128)
+  .pattern(/^[A-Za-z0-9._:-]+$/);
+
 module.exports = {
   createSchema,
   updateSchema,
   editSchema,
   invoiceIdSchema,
   sendSchema,
+  idempotencyKeySchema,
 };

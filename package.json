@@ -7,6 +7,8 @@
     "dev": "nodemon server.js",
     "seed:dummy": "node scripts/seedDummyData.js 30",
     "migrate:invoice-number-indexes": "node scripts/migrateInvoiceNumberIndexes.js",
+    "migrate:invoice-reliability-indexes": "node scripts/migrateInvoiceReliabilityIndexes.js",
+    "migrate:item-prices-decimal128": "node scripts/migrateItemPricesToDecimal128.js",
     "test": "jest --runInBand",
     "test:watch": "jest --watch"
   },
@@ -29,6 +31,7 @@
     "node-cron": "^3.0.3",
     "nodemailer": "^6.10.1",
     "pdf-invoice": "^1.0.2",
+    "pdfkit": "^0.8.3",
     "stripe": "^18.1.1",
     "swagger-jsdoc": "^6.2.8",
     "swagger-ui-express": "^5.0.1",

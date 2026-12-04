@@ -5,6 +5,7 @@
 
 const { Invoice } = require('../../models/invoice');
 const { InvoiceCounter } = require('../../models/invoiceCounter');
+const { InvoiceDelivery } = require('../../models/invoiceDelivery');
 const BaseRepository = require('./baseRepository');
 
 class InvoiceRepository extends BaseRepository {
@@ -67,6 +68,66 @@ class InvoiceRepository extends BaseRepository {
 
   async findByIdAndMerchant(invoiceId, merchantId) {
     return this.model.findOne({ _id: invoiceId, merchant: merchantId });
+  }
+
+  async findByCreateIdempotencyKey(merchantId, key) {
+    return this.model.findOne({ merchant: merchantId, createIdempotencyKey: key }).select('+createRequestHash');
+  }
+
+  async freezeIssuedSnapshot(invoiceId, merchantId, snapshot) {
+    return this.model.findOneAndUpdate(
+      { _id: invoiceId, merchant: merchantId, status: 'draft', issuedSnapshot: { $exists: false } },
+      { $set: { issuedSnapshot: snapshot } },
+      { new: true }
+    );
+  }
+
+  async markIssued(invoiceId, merchantId) {
+    return this.model.findOneAndUpdate(
+      { _id: invoiceId, merchant: merchantId, status: 'draft', issuedSnapshot: { $exists: true } },
+      { $set: { status: 'issued' } },
+      { new: true }
+    );
+  }
+
+  async createDelivery(data) {
+    return InvoiceDelivery.create(data);
+  }
+
+  async findDeliveryByKey(merchantId, key) {
+    return InvoiceDelivery.findOne({ merchantId, idempotencyKey: key });
+  }
+
+  async findActiveDelivery(invoiceId, merchantId) {
+    return InvoiceDelivery.findOne({
+      invoiceId,
+      merchantId,
+      status: { $in: ['queued', 'sending', 'outcome_unknown'] },
+    }).sort({ createdAt: -1 });
+  }
+
+  async claimDelivery(deliveryId) {
+    return InvoiceDelivery.findOneAndUpdate(
+      { _id: deliveryId, status: 'queued' },
+      { $set: { status: 'sending' }, $inc: { attemptCount: 1 } },
+      { new: true }
+    );
+  }
+
+  async updateDelivery(deliveryId, merchantId, updates) {
+    const update = { $set: updates };
+    if (['sent', 'failed'].includes(updates.status)) update.$unset = { activeInvoiceKey: 1 };
+    return InvoiceDelivery.findOneAndUpdate(
+      { _id: deliveryId, merchantId },
+      update,
+      { new: true, runValidators: true }
+    );
+  }
+
+  async findDeliveryStatus(invoiceId, merchantId) {
+    const invoice = await this.findByIdAndMerchant(invoiceId, merchantId);
+    if (!invoice) return null;
+    return InvoiceDelivery.find({ invoiceId, merchantId }).sort({ createdAt: -1 }).limit(20);
   }
 
   /**

@@ -2,7 +2,7 @@
 
 ## Purpose and status
 
-This plan maps the mobile client requirements to the backend implementation. Steps 1-3 are implemented in source, with the invoice index migration and production rollout still pending. Later steps remain proposed work. The API retains `GET /api/invoice/all` and `POST /api/invoice/send`; invoice writes now prefer `POST /api/invoice/create` and `PUT /api/invoice/:invoiceId`, with a deprecated `POST /api/invoice/edit` adapter.
+This plan maps mobile client requirements to backend code. Steps 1-6 are implemented in source, but the number and reliability index migrations, deployment, and integration verification remain pending. Steps 7-12 remain proposed or partially implemented as described below. The API retains `GET /api/invoice/all` and `POST /api/invoice/send`; invoice writes prefer `POST /api/invoice/create` and `PUT /api/invoice/:invoiceId`, with a deprecated `POST /api/invoice/edit` adapter.
 
 For the existing single-merchant data model, use the authenticated user's `_id` as the tenant key (`merchant`). If the product intends multiple users to share one account, agree on the canonical tenant identifier before implementing tenant-scoped indexes or authorization.
 
@@ -48,37 +48,41 @@ For the existing single-merchant data model, use the authenticated user's `_id` 
 
 **Acceptance status:** source paths are implemented. Concurrent allocation and migration are not runtime-verified; do not deploy until the index migration is applied successfully.
 
-**Acceptance:** concurrent creates for one tenant receive distinct numbers and different tenants may use the same number. Failed inserts do not reuse a reserved number. Request-level idempotency is still deferred to step 5, so a client retry can create a second invoice until that step ships.
+**Acceptance:** concurrent creates for one tenant receive distinct numbers and different tenants may use the same number. Failed inserts do not reuse a reserved number. Create retry behavior is covered under step 5; runtime verification remains pending.
 
 ### 4. Make invoice calculations server-authoritative
 
-1. Select a decimal-safe representation: MongoDB `Decimal128`, or integer minor units with an explicit currency scale. Avoid binary floating-point arithmetic for persisted accounting values.
-2. Define how unit price, quantity, line discounts, invoice discounts, taxes, and rounding are represented and applied. Validate supported currency codes and precision.
-3. Accept editable inputs (item ID, quantity, and explicitly supported discount/tax inputs), load owned item prices and tax settings server-side, then calculate line and invoice totals on the server.
-4. Ignore or reject client-submitted totals; return server-calculated totals and currency precision.
-5. At issue time, persist an immutable snapshot containing the invoice number, currency, customer identity/address fields, item descriptions/prices, quantities, discounts, taxes, rounding results, and final totals. Generate exports from this snapshot.
+**Status: implemented in source for new/updated invoices; accounting policy and legacy data migration still need owner review.**
 
-**Acceptance:** the same request produces the same server totals across supported platforms; later edits to catalog/customer records do not change issued invoice exports.
+1. `src/utils/money.js` uses integer minor units (`BigInt`) for calculations and persists invoice and catalog monetary values as MongoDB `Decimal128`; monetary response fields are decimal strings. Currency and precision derive from the merchant's `base_currency` and `Intl` currency metadata. Existing item prices are migrated by `npm run migrate:item-prices-decimal128` (dry-run, backup, then `-- --apply`); conversion cannot recover precision already lost when the old number was saved.
+2. Item `price` is the catalog unit price. `taxRateBps` is an optional integer from 0 to 10000 (basis points). Invoice `discount` is a fixed currency amount, allocated proportionally across lines using largest remainder, with ties resolved by line order. Tax is calculated on each line after allocated discount and rounded half-up to the currency's minor unit. Submitted subtotal/line subtotal/total are accepted for request compatibility but ignored.
+3. Create/update request inputs are customer, issue/due dates, item IDs and quantities, plus optional discount. Server loads owned item prices and tax rates; current customer and item details are copied into a versioned draft snapshot. The client must not submit authoritative prices or tax settings.
+4. First send freezes `issuedSnapshot`; PDF export uses that snapshot. Once frozen, the invoice cannot be edited. Legacy invoices without snapshots use a best-effort snapshot from current referenced records when sent; historical accuracy for those records cannot be reconstructed automatically.
+5. Item create/update accepts `taxRateBps`. Review catalog tax configuration and the fixed-discount policy with the product/accounting owner before rollout.
+
+**Acceptance status:** calculation and snapshot paths and item price migration are present in source. Cross-platform rounding, migration results, and legal/accounting policy review remain unverified.
 
 ### 5. Add idempotency to create and send
 
-1. Define an `Idempotency-Key` header for invoice creation and send requests; require a bounded, opaque key for these mutations.
-2. Persist key, tenant, operation, request hash, processing state, response/result reference, and expiry under a unique index such as `{ tenant, operation, key }`.
-3. Atomically claim the key before processing. A repeat with the same body returns the original result; a repeat with a different body returns a stable conflict error; an in-progress request returns a retryable response.
-4. Keep invoice creation and idempotency result persistence transactionally consistent.
-5. For sending, record a delivery operation and provider acceptance/result. Use provider idempotency support where available; otherwise use a durable outbox/worker and deduplicate local delivery jobs. Never claim success before provider acceptance.
+**Status: implemented in source; unique indexes must be migrated before deployment.**
 
-**Acceptance:** repeating a timed-out create does not create another invoice; repeating send does not enqueue or send another message for the same idempotency key.
+1. `POST /api/invoice/create`, create-through-legacy `POST /api/invoice/edit`, and `POST /api/invoice/send` require `Idempotency-Key` (8–128 ASCII letters, digits, `.`, `_`, `:`, or `-`). Scope is authenticated tenant plus operation. Reuse a key only for retries of the identical logical request.
+2. `IdempotencyRecord` stores request hash, processing lease, completed response, and expiry. Matching completed requests replay the saved result; body mismatch returns 409; an active operation returns 409. Records expire after 24 hours. Invoice creation also stores its key/hash on the invoice with a unique partial index, allowing recovery after the generic record expires or a process stops after invoice insertion.
+3. Delivery keys/results are retained in `invoice_deliveries`; one active/unresolved delivery per invoice is enforced by a unique partial index. A definite failed send can be intentionally retried with a new key. An ambiguous provider outcome is not automatically retried.
+4. The implementation uses persistent unique claims, leases, and resource-level recovery instead of a MongoDB multi-document transaction. It does not promise atomic commit across invoice and idempotency record; the resource-level key is the create recovery mechanism.
+
+**Acceptance status:** code is present. Run `npm run migrate:invoice-reliability-indexes` in dry-run mode, resolve reported conflicts, back up, then use `npm run migrate:invoice-reliability-indexes -- --apply` before deploying. Retry and concurrency behavior is not integration-tested.
 
 ### 6. Define invoice delivery states and retry behavior
 
-1. Add delivery records or invoice delivery metadata with states such as `queued`, `sending`, `sent`, and `failed`, timestamps, attempt count, and provider message/reference ID.
-2. Return delivery state from send and invoice detail/list APIs.
-3. Separate permanent validation failures from transient provider/network failures using stable machine-readable error codes and retry guidance.
-4. Audit the actor, invoice, operation, outcome, and provider reference without storing message contents or sensitive customer details unnecessarily.
-5. Ensure audit/delivery records are durable. Do not rely solely on fire-and-forget `setImmediate` writes for required business history.
+**Status: implemented in source; provider configuration, operations workflow, and database indexes must be verified before deployment.**
 
-**Acceptance:** `sent` means provider acceptance; failed and retryable attempts are visible and safely repeatable.
+1. `invoice_deliveries` records `queued`, `sending`, `sent`, `failed`, or `outcome_unknown`, attempt count, timestamps, provider message ID, and bounded error metadata. `POST /api/invoice/send` returns its delivery DTO; `GET /api/invoice/:invoiceId/delivery` returns account-scoped history.
+2. `sent` is recorded only after Nodemailer reports the target recipient in its accepted list. Send URLs use configured `frontendUrl`, not the incoming Host header.
+3. Responses expose stable codes for key conflicts, active deliveries, provider rejection/failure, and unknown outcome. Definite failures release the active invoice lock and permit intentional retry with a new key. Network errors that may occur after provider acceptance become `outcome_unknown`; the lock remains, and operators must reconcile provider logs before resolving/retrying. There is not yet an admin reconciliation endpoint.
+4. Queue/attempt/failure/acceptance audit events use durable audit writes. Audit metadata avoids message body and recipient address. A post-acceptance audit failure is logged and does not change accepted provider state.
+
+**Acceptance status:** implementation and endpoints are present; SMTP/provider behavior, audit persistence under outage, and recovery operations have not been integration-tested.
 
 ### 7. Formalize invoice lifecycle and immutable history
 

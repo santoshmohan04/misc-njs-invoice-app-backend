@@ -34,7 +34,7 @@ These review documents describe current source observations and proposed work; t
 
 ### Current implementation caveats
 
-The source now includes server-assigned tenant-scoped invoice numbers and ownership checks, but the database index migration must run before rollout. Invoice email sending still has a known issue; invoice listing remains unbounded; accounting is not server-authoritative; and idempotency and refresh-token rotation are not implemented. See [`app_improvements.md`](app_improvements.md) for status and evidence.
+The source now includes server-assigned tenant-scoped invoice numbers, ownership checks, server-side accounting and snapshots, create/send idempotency, and delivery records. Apply the item price conversion and both invoice index migrations before rollout. Invoice listing remains unbounded; refresh-token rotation is not implemented. See [`app_improvements.md`](app_improvements.md) for status and evidence.
 
 ## API Documentation (Swagger UI)
 

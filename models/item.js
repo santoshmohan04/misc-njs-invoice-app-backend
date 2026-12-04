@@ -11,9 +11,17 @@ const ItemSchema = new Schema({
         minlength: 4
     },
     price: {
+        type: Schema.Types.Decimal128,
+        required: true,
+        min: 0,
+    },
+    taxRateBps: {
         type: Number,
         required: true,
         min: 0,
+        max: 10000,
+        default: 0,
+        validate: { validator: Number.isInteger, message: 'Tax rate must be an integer number of basis points' },
     },
     description: {
         type: String,
@@ -29,7 +37,8 @@ const ItemSchema = new Schema({
 ItemSchema.methods.toJSON = function () {
     const item = this;
     const itemObject = item.toObject();
-    return _.pick(itemObject, ["_id", "name", "price", "description", "merchant"]);
+    itemObject.price = itemObject.price == null ? null : itemObject.price.toString();
+    return _.pick(itemObject, ["_id", "name", "price", "taxRateBps", "description", "merchant"]);
 }
 
 const Item = mongoose.model('Item', ItemSchema, 'items')

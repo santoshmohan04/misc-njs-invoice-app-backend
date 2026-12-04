@@ -2,7 +2,7 @@
 
 A current reference for the backend's runtime architecture, routes, security model, data shapes, and dependencies.
 
-This describes implemented source paths, not a runtime certification. Current known gaps and implementation status are tracked in [`app_improvements.md`](app_improvements.md); backend and mobile coordination work is documented in [`docs/BACKEND_CHANGE_PLAN.md`](docs/BACKEND_CHANGE_PLAN.md) and [`docs/CLIENT_INTEGRATION_GUIDE.md`](docs/CLIENT_INTEGRATION_GUIDE.md). Invoice number allocation and invoice ownership checks are now implemented in source, but the database index migration and deployment remain pending. Invoice listing is unbounded, accounting remains client-supplied, refresh tokens are not rotated, and invoice email delivery still has a known issue.
+This describes implemented source paths, not a runtime certification. Current known gaps and implementation status are tracked in [`app_improvements.md`](app_improvements.md); backend and mobile coordination work is documented in [`docs/BACKEND_CHANGE_PLAN.md`](docs/BACKEND_CHANGE_PLAN.md) and [`docs/CLIENT_INTEGRATION_GUIDE.md`](docs/CLIENT_INTEGRATION_GUIDE.md). Source now implements tenant-scoped invoice numbering, ownership checks, server accounting/snapshots, create/send idempotency, and delivery records. Apply the item-price conversion and invoice index migrations before rollout. Invoice listing is unbounded and refresh tokens are not rotated.
 
 ---
 
@@ -124,9 +124,12 @@ HTTP request
 | Feature | Detail |
 |---|---|
 | Create or update invoice | `POST /api/invoice/create` assigns the number; `PUT /api/invoice/:invoiceId` updates by ID and merchant. Legacy `POST /api/invoice/edit` requires an ID to update. |
+| Accounting | Server uses owned catalog prices, tax basis points, merchant currency, decimal-safe calculations, and string money values. First send freezes an issued snapshot. |
+| Idempotency | Create and send require `Idempotency-Key`; matching retries replay, mismatched payloads conflict. |
 | List all invoices | Returns all invoices for the merchant without pagination; the repository requests the associated payment when one exists |
 | Invoice statistics | Totals and outstanding amounts |
-| Send invoice by email | Generates a PDF, emails it to the customer, and includes a payment link |
+| Send invoice by email | Generates PDF from issued snapshot, records delivery state, and reports sent only after provider recipient acceptance |
+| Delivery history | `GET /api/invoice/:invoiceId/delivery` returns recent account-scoped attempts |
 
 ### 3.5 Payment Processing
 | Feature | Detail |
@@ -355,7 +358,8 @@ The config file also defines upload limits, but no active upload route exists ye
 |---|---|---|
 | `_id` | ObjectId | Auto |
 | `name` | String | Unique, required |
-| `price` | Number | Required |
+| `price` | Decimal128 | Required; API accepts decimal string or number and returns a decimal string |
+| `taxRateBps` | Number | Optional integer from 0 to 10000 basis points |
 | `description` | String | Optional |
 | `merchant` | ObjectId | Ref to User |
 
@@ -368,10 +372,11 @@ The config file also defines upload limits, but no active upload route exists ye
 | `customer` | ObjectId | Ref to Customer |
 | `issued` | Date | Required |
 | `due` | Date | Required |
-| `items` | Array | Invoice line items with item, quantity, subtotal |
-| `subtotal` | Number | Required |
-| `discount` | Number | Required |
-| `total` | Number | Required |
+| `items` | Array | Item ref, quantity, Decimal128 price/totals, and snapshot description/tax fields |
+| `subtotal` / `discount` / `tax` / `total` | Decimal128 | Server-calculated and returned as decimal strings |
+| `currency` / `currencyPrecision` | String / Number | Merchant currency and supported minor-unit precision |
+| `snapshot` / `issuedSnapshot` | Mixed | Draft snapshot and frozen first-send snapshot used for export |
+| `status` | String | draft, issued, paid, void, archived |
 | `payment` | Virtual relationship | Populated from `Payment.invoice`; the earlier stored-field/virtual name conflict has been removed in source. |
 
 ### Payment
@@ -418,10 +423,10 @@ The config file also defines upload limits, but no active upload route exists ye
 
 When a merchant calls `POST /api/invoice/send`:
 
-1. `pdf-invoice` renders the invoice into a PDF and writes it to a unique file under `attachments/`.
+1. `pdfkit` renders the frozen invoice snapshot into a PDF and writes it to a unique file under `attachments/`.
 2. `nodemailer` sends that PDF to the customer's email address.
 3. The email body includes a payment link in the legacy portal format: `<baseUrl>/payment/id/<paymentId>`.
-4. The service attempts to delete the temporary PDF after successful email delivery; cleanup is not guaranteed on send failure. Stale PDFs are also cleaned up by a scheduled job.
+4. Delivery records track queued/sending/sent/failed/outcome_unknown. `sent` means the SMTP provider accepted the recipient. The service cleans up its temporary PDF in a `finally` block; stale PDFs are also cleaned up by a scheduled job.
 
 Required environment variables: `EMAIL_USER`, `EMAIL_PASS`, `EMAIL_SERVICE`, and `EMAIL_FROM`.
 

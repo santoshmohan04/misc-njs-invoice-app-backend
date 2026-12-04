@@ -65,7 +65,8 @@ router.post('/create', authenticate, validate(createSchema), asyncHandler(async 
   const itemData = {
     name: req.body.name,
     description: req.body.description,
-    price: req.body.price,
+    price: String(req.body.price),
+    taxRateBps: req.body.taxRateBps,
     category: req.body.category,
     quantity: req.body.quantity,
   };
@@ -212,7 +213,8 @@ router.put('/:id', authenticate, validate(updateSchema), asyncHandler(async (req
   const updateData = {
     name: req.body.name,
     description: req.body.description,
-    price: req.body.price,
+    price: req.body.price === undefined ? undefined : String(req.body.price),
+    taxRateBps: req.body.taxRateBps,
     category: req.body.category,
     quantity: req.body.quantity,
   };
