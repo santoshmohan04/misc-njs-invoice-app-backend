@@ -14,7 +14,7 @@ Invoice listings include the associated payment record when one exists.
 - **Account Locking**: Accounts locked for 2 hours after 5 failed login attempts
 - **Multi-Device Support**: Users can be logged in on multiple devices
 - **Logout All**: Ability to logout from all devices/sessions
-- **Token Refresh**: Secure token renewal without re-authentication
+- **Token Refresh**: Issues a new access token from a valid refresh token; refresh-token rotation/reuse detection is not implemented
 - **Flexible Token Extraction**: Supports both `x-auth` header and `Authorization: Bearer` header
 
 ### Security Features
@@ -23,6 +23,18 @@ Invoice listings include the associated payment record when one exists.
 - Input validation using Joi schemas
 - MongoDB TTL indexes for automatic token cleanup
 - CORS and security headers support
+
+## Backend review and coordination documents
+
+- [`app_improvements.md`](app_improvements.md) tracks which reviewed improvements are implemented, partial, or outstanding.
+- [`docs/BACKEND_CHANGE_PLAN.md`](docs/BACKEND_CHANGE_PLAN.md) provides the proposed backend implementation sequence.
+- [`docs/CLIENT_INTEGRATION_GUIDE.md`](docs/CLIENT_INTEGRATION_GUIDE.md) describes the mobile client changes needed after the backend contract is agreed and released.
+
+These review documents describe current source observations and proposed work; they are not a claim that the planned changes have shipped.
+
+### Current implementation caveats
+
+The source now includes server-assigned tenant-scoped invoice numbers and ownership checks, but the database index migration must run before rollout. Invoice email sending still has a known issue; invoice listing remains unbounded; accounting is not server-authoritative; and idempotency and refresh-token rotation are not implemented. See [`app_improvements.md`](app_improvements.md) for status and evidence.
 
 ## API Documentation (Swagger UI)
 

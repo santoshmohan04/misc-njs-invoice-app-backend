@@ -8,7 +8,6 @@ const InvoiceSchema = new Schema({
         type: String,
         trim: true,
         required: true,
-        unique: true,
         minlength: 8
     },
     merchant: {
@@ -66,15 +65,10 @@ const InvoiceSchema = new Schema({
         min: 0,
         type: Number,
         required: true,
-    },
-    payment: {
-        type: Schema.ObjectId,
-        ref: 'Payment',
-        required: false,
     }
 })
 
-InvoiceSchema.index({number: 1, customer: 1}, {unique: true});
+InvoiceSchema.index({ merchant: 1, number: 1 }, { unique: true, name: 'merchant_1_number_1' });
 
 InvoiceSchema.virtual('payment', {
     ref: Payment,

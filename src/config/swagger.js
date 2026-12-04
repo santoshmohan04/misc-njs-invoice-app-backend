@@ -224,9 +224,10 @@ const components = {
     },
     InvoiceEditRequest: {
       type: 'object',
-      required: ['number', 'customer', 'issued', 'due', 'items', 'subtotal', 'discount', 'total'],
+      required: ['customer', 'issued', 'due', 'items', 'subtotal', 'discount', 'total'],
       properties: {
-        number: { type: 'string', minLength: 8, example: 'INV-2024-001' },
+        invoiceId: { type: 'string', format: 'objectId', description: 'Supply to update an existing invoice; omit with number omitted to create a new invoice.' },
+        number: { type: 'string', deprecated: true, description: 'Never used as an identity or update key. Supplying it without invoiceId returns 409 on the legacy route.' },
         customer: { type: 'string', example: '64a1b2c3d4e5f6a7b8c9d0e2' },
         issued: { type: 'string', format: 'date-time', example: '2024-01-15T00:00:00.000Z' },
         due: { type: 'string', format: 'date-time', example: '2024-02-15T00:00:00.000Z' },
@@ -240,6 +241,24 @@ const components = {
         payment: { type: 'string', nullable: true, example: '64a1b2c3d4e5f6a7b8c9d0e4' },
       },
     },
+    InvoiceCreateRequest: {
+      type: 'object',
+      required: ['customer', 'issued', 'due', 'items', 'subtotal', 'discount', 'total'],
+      description: 'Legacy accounting fields remain required for this migration release. The server assigns number; supplied totals are not yet recalculated server-side.',
+      properties: {
+        customer: { type: 'string', example: '64a1b2c3d4e5f6a7b8c9d0e2' },
+        issued: { type: 'string', format: 'date-time' },
+        due: { type: 'string', format: 'date-time' },
+        items: { type: 'array', minItems: 1, maxItems: 200, items: { $ref: '#/components/schemas/InvoiceItem' } },
+        subtotal: { type: 'number', minimum: 0 },
+        discount: { type: 'number', minimum: 0 },
+        total: { type: 'number', minimum: 0 },
+      },
+    },
+    InvoiceUpdateRequest: {
+      allOf: [{ $ref: '#/components/schemas/InvoiceCreateRequest' }],
+      description: 'Fields that can be edited. Invoice number, merchant, payment relationship, and customer are immutable through this endpoint.',
+    },
     InvoiceSendRequest: {
       type: 'object',
       required: ['payment'],
@@ -251,7 +270,7 @@ const components = {
       type: 'object',
       properties: {
         _id: { type: 'string', example: '64a1b2c3d4e5f6a7b8c9d0e5' },
-        number: { type: 'string', example: 'INV-2024-001' },
+        number: { type: 'string', example: 'INV-000001', description: 'Canonical number assigned by the server within the merchant account.' },
         customer: { $ref: '#/components/schemas/Customer' },
         issued: { type: 'string', format: 'date-time' },
         due: { type: 'string', format: 'date-time' },

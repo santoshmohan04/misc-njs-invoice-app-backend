@@ -5,6 +5,7 @@
 
 const invoiceRepository = require('../repositories/invoiceRepository');
 const customerRepository = require('../repositories/customerRepository');
+const { Item } = require('../../models/item');
 const { createSuccessResponse, createErrorResponse } = require('../helpers/responseHelper');
 const Logger = require('../utils/logger');
 const storage = require('../config/storage');
@@ -17,47 +18,91 @@ class InvoiceService {
    * @param {string} merchantId - Merchant ID
    * @returns {Promise<Object>} Invoice result
    */
-  static async createOrUpdate(invoiceData, merchantId) {
+  static async createOrUpdate(invoiceData, merchantId, invoiceId = null) {
     try {
-      Logger.info('Invoice create/update attempt', { merchantId, invoiceNumber: invoiceData.number });
+      Logger.info('Invoice create/update attempt', { merchantId, invoiceId });
 
-      // Validate customer exists and belongs to merchant
-      const customer = await customerRepository.findById(invoiceData.customer);
-      if (!customer || !customer.merchant || !merchantId || customer.merchant.toString() !== merchantId.toString()) {
+      if (!merchantId) {
+        return createErrorResponse('Authenticated merchant is required', 401);
+      }
+
+      const customer = await customerRepository.findOne({
+        _id: invoiceData.customer,
+        merchant: merchantId,
+      });
+      if (!customer) {
         return createErrorResponse('Customer not found', 404);
       }
 
-      // Set merchant ID
-      invoiceData.merchant = merchantId;
+      const itemIds = [...new Set((invoiceData.items || []).map((line) => String(line.item)))];
+      const ownedItems = await Item.find({
+        _id: { $in: itemIds },
+        merchant: merchantId,
+      }).select('_id');
+      if (ownedItems.length !== itemIds.length) {
+        return createErrorResponse('One or more items were not found', 404);
+      }
 
-      const invoice = await invoiceRepository.upsert(invoiceData);
+      let invoice;
+      let action;
+      if (invoiceId) {
+        const existingInvoice = await invoiceRepository.findByIdAndMerchant(invoiceId, merchantId);
+        if (!existingInvoice) {
+          return createErrorResponse('Invoice not found', 404);
+        }
+        if (String(existingInvoice.customer) !== String(invoiceData.customer)) {
+          return createErrorResponse('Customer cannot be changed on an existing invoice', 400);
+        }
 
-      // If this is a new invoice, increment customer invoice count
-      if (!invoice.lastErrorObject?.updatedExisting) {
-        await customerRepository.incrementInvoiceCount(invoiceData.customer, invoiceData.total);
-        Logger.info('New invoice created and customer count incremented', {
-          invoiceId: invoice._id,
-          customerId: invoiceData.customer
-        });
+        invoice = await invoiceRepository.updateForMerchant(invoiceId, merchantId, invoiceData);
+        action = 'invoice.update';
       } else {
-        Logger.info('Existing invoice updated', { invoiceId: invoice._id });
+        // The counter is atomic per merchant. Unique-index collisions with
+        // legacy invoice numbers consume a sequence and retry; numbers are
+        // never reused, so gaps are expected after failed inserts.
+        for (let attempt = 0; attempt < 10; attempt += 1) {
+          const number = await invoiceRepository.allocateNextNumber(merchantId);
+          try {
+            invoice = await invoiceRepository.createForMerchant({
+              customer: invoiceData.customer,
+              issued: invoiceData.issued,
+              due: invoiceData.due,
+              items: invoiceData.items,
+              subtotal: invoiceData.subtotal,
+              discount: invoiceData.discount,
+              total: invoiceData.total,
+              merchant: merchantId,
+              number,
+            });
+            break;
+          } catch (error) {
+            if (error.code !== 11000 || attempt === 9) {
+              throw error;
+            }
+          }
+        }
+        if (!invoice) {
+          throw new Error('Unable to create invoice after number allocation retries');
+        }
+        await customerRepository.incrementInvoiceCount(invoiceData.customer, invoiceData.total);
+        action = 'invoice.create';
       }
 
       await AuditService.log({
         actorId: merchantId,
-        action: invoice.lastErrorObject?.updatedExisting ? 'invoice.update' : 'invoice.create',
+        action,
         entityType: 'invoice',
         entityId: invoice._id.toString(),
         metadata: { number: invoice.number, customer: invoiceData.customer },
       });
 
-      return createSuccessResponse({ invoice }, 'Invoice updated successfully');
+      return createSuccessResponse({ invoice }, invoiceId ? 'Invoice updated successfully' : 'Invoice created successfully');
 
     } catch (error) {
       Logger.error('Invoice create/update failed', {
         error: error.message,
         merchantId,
-        invoiceData
+        invoiceId,
       });
       return createErrorResponse('Invoice update failed', 400);
     }
@@ -115,7 +160,7 @@ class InvoiceService {
     try {
       Logger.info('PDF generation attempt', { paymentId, userId: user._id });
 
-      const invoice = await invoiceRepository.findForPdfGeneration(paymentId);
+      const invoice = await invoiceRepository.findForPdfGeneration(paymentId, user._id);
 
       if (!invoice) {
         return createErrorResponse('Payment not found', 404);
@@ -182,7 +227,7 @@ class InvoiceService {
         return pdfResult;
       }
 
-      const invoice = await invoiceRepository.findForPdfGeneration(paymentId);
+      const invoice = await invoiceRepository.findForPdfGeneration(paymentId, user._id);
       const fullUrl = `${baseUrl}/payment/id/${paymentId}`;
 
       // Configure email transporter

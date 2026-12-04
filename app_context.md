@@ -2,6 +2,8 @@
 
 A current reference for the backend's runtime architecture, routes, security model, data shapes, and dependencies.
 
+This describes implemented source paths, not a runtime certification. Current known gaps and implementation status are tracked in [`app_improvements.md`](app_improvements.md); backend and mobile coordination work is documented in [`docs/BACKEND_CHANGE_PLAN.md`](docs/BACKEND_CHANGE_PLAN.md) and [`docs/CLIENT_INTEGRATION_GUIDE.md`](docs/CLIENT_INTEGRATION_GUIDE.md). Invoice number allocation and invoice ownership checks are now implemented in source, but the database index migration and deployment remain pending. Invoice listing is unbounded, accounting remains client-supplied, refresh tokens are not rotated, and invoice email delivery still has a known issue.
+
 ---
 
 ## 1. Overview
@@ -91,7 +93,7 @@ HTTP request
 | Login | Email and password login with brute-force protection |
 | Token refresh | Issues a new access token from a valid refresh token |
 | Logout current | Revokes the current access token and refresh token session when present |
-| Logout all | Removes all stored tokens for the user and revokes refresh tokens |
+| Logout all | Removes token entries from the user document; dedicated refresh-token documents are not explicitly marked revoked by this path |
 | Token verify | Validates a token and returns the associated user payload |
 | Get profile | Returns the authenticated merchant profile |
 | Edit profile | Updates company, phone, address, and base_currency |
@@ -121,8 +123,8 @@ HTTP request
 ### 3.4 Invoice Management
 | Feature | Detail |
 |---|---|
-| Create or update invoice | Upsert by invoice number and validate customer ownership |
-| List all invoices | Returns all invoices for the merchant, with the associated payment populated when one exists |
+| Create or update invoice | `POST /api/invoice/create` assigns the number; `PUT /api/invoice/:invoiceId` updates by ID and merchant. Legacy `POST /api/invoice/edit` requires an ID to update. |
+| List all invoices | Returns all invoices for the merchant without pagination; the repository requests the associated payment when one exists |
 | Invoice statistics | Totals and outstanding amounts |
 | Send invoice by email | Generates a PDF, emails it to the customer, and includes a payment link |
 
@@ -204,7 +206,9 @@ Protected endpoints accept the access token through `x-auth`, `Authorization: Be
 ### Invoices - `/api/invoice`
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| POST | `/api/invoice/edit` | Required | Create or update invoice |
+| POST | `/api/invoice/create` | Required | Create invoice with server-assigned merchant-scoped number |
+| PUT | `/api/invoice/:invoiceId` | Required | Update by invoice ID within the merchant account |
+| POST | `/api/invoice/edit` | Required | Deprecated adapter; update requires `invoiceId`; number-only updates are rejected |
 | GET | `/api/invoice/all` | Required | List invoices |
 | POST | `/api/invoice/send` | Required | Email invoice PDF to customer |
 | GET | `/api/invoice/statistics` | Required | Invoice statistics |
@@ -273,7 +277,7 @@ Refresh token extraction order is:
 2. Request body `refreshToken`
 3. `x-refresh-token` header
 
-Access tokens are persisted in the `User.tokens` array for backward-compatible auth checks. Refresh tokens are stored in the dedicated `refresh_tokens` collection and are also mirrored into the user document during the migration period. Logout revokes the current refresh token when available, and logout-all revokes all refresh tokens for the user.
+Access tokens are persisted in the `User.tokens` array for backward-compatible auth checks. Refresh tokens are stored in the dedicated `refresh_tokens` collection and are also mirrored into the user document during the migration period. Current-session logout removes the supplied access token and marks the supplied refresh-token document revoked. Refresh currently issues a new access token but does not rotate the refresh token or detect reuse. Logout-all removes the user's token entries; it does not explicitly mark all dedicated refresh-token documents revoked, though refresh also checks for the token in the user document.
 
 The default inactivity timeout is 30 minutes. After that, authenticated requests are rejected even if the JWT is still valid.
 
@@ -287,7 +291,7 @@ Login lockout is enforced after 5 failed attempts and lasts 2 hours. Successful 
 |---|---|
 | HTTP security headers | Helmet with CSP, HSTS, frameguard, noSniff, referrer policy, hidePoweredBy |
 | CORS | Allowlist from `FRONTEND_URL` and `CORS_ORIGINS`; localhost origins are allowed in development; credentials are enabled; custom auth headers are allowed |
-| Rate limiting | 100 requests per 15 minutes for `/api/*`, 5 login attempts per 15 minutes, and a user-scoped limiter for authenticated requests |
+| Rate limiting | 100 requests per 15 minutes for `/api/*` and 5 login attempts per 15 minutes. A user-scoped limiter is configured/exported but is not mounted on the active routes. |
 | Password hashing | bcrypt with 12 salt rounds by default |
 | JWT access tokens | HS256 signed with `JWT_SECRET` |
 | JWT refresh tokens | HS256 signed with `JWT_REFRESH_SECRET` |
@@ -359,7 +363,7 @@ The config file also defines upload limits, but no active upload route exists ye
 | Field | Type | Notes |
 |---|---|---|
 | `_id` | ObjectId | Auto |
-| `number` | String | Unique, required |
+| `number` | String | Required; unique per merchant in the schema. Existing database indexes require migration before rollout. |
 | `merchant` | ObjectId | Ref to User |
 | `customer` | ObjectId | Ref to Customer |
 | `issued` | Date | Required |
@@ -368,7 +372,7 @@ The config file also defines upload limits, but no active upload route exists ye
 | `subtotal` | Number | Required |
 | `discount` | Number | Required |
 | `total` | Number | Required |
-| `payment` | Payment object | Optional one-to-one virtual relationship; populated in invoice lists when a payment exists |
+| `payment` | Virtual relationship | Populated from `Payment.invoice`; the earlier stored-field/virtual name conflict has been removed in source. |
 
 ### Payment
 | Field | Type | Notes |
@@ -417,7 +421,7 @@ When a merchant calls `POST /api/invoice/send`:
 1. `pdf-invoice` renders the invoice into a PDF and writes it to a unique file under `attachments/`.
 2. `nodemailer` sends that PDF to the customer's email address.
 3. The email body includes a payment link in the legacy portal format: `<baseUrl>/payment/id/<paymentId>`.
-4. The temporary PDF is deleted after the email is sent, and stale PDFs are also cleaned up by a scheduled job.
+4. The service attempts to delete the temporary PDF after successful email delivery; cleanup is not guaranteed on send failure. Stale PDFs are also cleaned up by a scheduled job.
 
 Required environment variables: `EMAIL_USER`, `EMAIL_PASS`, `EMAIL_SERVICE`, and `EMAIL_FROM`.
 

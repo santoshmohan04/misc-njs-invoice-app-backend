@@ -15,10 +15,99 @@ const validate = require('../middlewares/validate');
 const asyncHandler = require('../helpers/asyncHandler');
 
 // Validation schemas
-const { editSchema } = require('../validations/invoiceValidations');
+const {
+  createSchema,
+  updateSchema,
+  editSchema,
+  invoiceIdSchema,
+  sendSchema,
+} = require('../validations/invoiceValidations');
 
 // Response helpers
 const { sendSuccess, sendError } = require('../helpers/responseHelper');
+
+const getInvoiceData = (body) => ({
+  customer: body.customer,
+  issued: body.issued,
+  due: body.due,
+  items: body.items,
+  subtotal: body.subtotal,
+  discount: body.discount,
+  total: body.total,
+});
+
+/**
+ * @swagger
+ * /api/invoice/create:
+ *   post:
+ *     tags: [Invoices]
+ *     summary: Create an invoice with a server-assigned number
+ *     description: The tenant is the authenticated user's account. The number is allocated from that account's atomic sequence. Legacy client accounting fields are accepted for this migration release; the server checks customer/item ownership but does not yet recalculate those values.
+ *     security:
+ *       - bearerAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             $ref: '#/components/schemas/InvoiceCreateRequest'
+ *     responses:
+ *       201:
+ *         description: Invoice created with its canonical number
+ *       400:
+ *         $ref: '#/components/responses/ValidationError'
+ *       401:
+ *         $ref: '#/components/responses/UnauthorizedError'
+ *       404:
+ *         description: Customer or item not found within the account
+ */
+router.post('/create', authenticate, validate(createSchema), asyncHandler(async (req, res) => {
+  const result = await InvoiceService.createOrUpdate(getInvoiceData(req.body), req.user._id);
+  if (!result.success) {
+    return sendError(res, result.message, result.statusCode);
+  }
+  return sendSuccess(res, result.data, result.message, 201);
+}));
+
+/**
+ * @swagger
+ * /api/invoice/{invoiceId}:
+ *   put:
+ *     tags: [Invoices]
+ *     summary: Update an invoice by ID
+ *     description: Updates an invoice only when it belongs to the authenticated account. Invoice number and customer cannot be changed.
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: invoiceId
+ *         required: true
+ *         schema:
+ *           type: string
+ *           pattern: '^[0-9a-fA-F]{24}$'
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             $ref: '#/components/schemas/InvoiceUpdateRequest'
+ *     responses:
+ *       200:
+ *         description: Invoice updated
+ *       404:
+ *         description: Invoice, customer, or item not found within the account
+ */
+router.put('/:invoiceId', authenticate, validate(invoiceIdSchema, 'params'), validate(updateSchema), asyncHandler(async (req, res) => {
+  const result = await InvoiceService.createOrUpdate(
+    getInvoiceData(req.body),
+    req.user._id,
+    req.params.invoiceId
+  );
+  if (!result.success) {
+    return sendError(res, result.message, result.statusCode);
+  }
+  return sendSuccess(res, result.data, result.message);
+}));
 
 /**
  * @swagger
@@ -27,7 +116,7 @@ const { sendSuccess, sendError } = require('../helpers/responseHelper');
  *     tags:
  *       - Invoices
  *     summary: Create or update an invoice
- *     description: Creates a new invoice or updates an existing one (upsert by invoice number).
+ *     description: Deprecated compatibility route. Create by omitting both invoiceId and number; update by supplying invoiceId. A client-supplied number without invoiceId returns 409, and a number is never used as an update key.
  *     security:
  *       - bearerAuth: []
  *     requestBody:
@@ -38,6 +127,7 @@ const { sendSuccess, sendError } = require('../helpers/responseHelper');
  *             $ref: '#/components/schemas/InvoiceEditRequest'
  *           example:
  *             number: INV-2024-001
+ *             invoiceId: "64a1b2c3d4e5f6a7b8c9d0e5"
  *             customer: "64a1b2c3d4e5f6a7b8c9d0e2"
  *             issued: "2024-01-15T00:00:00.000Z"
  *             due: "2024-02-15T00:00:00.000Z"
@@ -65,23 +155,25 @@ const { sendSuccess, sendError } = require('../helpers/responseHelper');
  *         $ref: '#/components/responses/ValidationError'
  *       401:
  *         $ref: '#/components/responses/UnauthorizedError'
+ *       409:
+ *         description: A client-supplied number was used without invoiceId
  *       500:
  *         $ref: '#/components/responses/ServerError'
  */
 router.post('/edit', authenticate, validate(editSchema), asyncHandler(async (req, res) => {
-  const invoiceData = {
-    number: req.body.number,
-    customer: req.body.customer,
-    issued: req.body.issued,
-    due: req.body.due,
-    items: req.body.items,
-    subtotal: req.body.subtotal,
-    discount: req.body.discount,
-    total: req.body.total,
-    payment: req.body.payment,
-  };
+  if (req.body.number && !req.body.invoiceId) {
+    return sendError(
+      res,
+      'Invoice number can no longer identify an invoice. Use POST /api/invoice/create or provide invoiceId to update.',
+      409
+    );
+  }
 
-  const result = await InvoiceService.createOrUpdate(invoiceData, req.user._id);
+  const result = await InvoiceService.createOrUpdate(
+    getInvoiceData(req.body),
+    req.user._id,
+    req.body.invoiceId || null
+  );
 
   if (!result.success) {
     return sendError(res, result.message, result.statusCode);
@@ -165,7 +257,7 @@ router.get('/all', authenticate, asyncHandler(async (req, res) => {
  *       500:
  *         $ref: '#/components/responses/ServerError'
  */
-router.post('/send', authenticate, asyncHandler(async (req, res) => {
+router.post('/send', authenticate, validate(sendSchema), asyncHandler(async (req, res) => {
   const protocol = req.protocol;
   const host = req.get('host');
   const baseUrl = `${protocol}://${host}`;

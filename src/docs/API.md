@@ -84,10 +84,40 @@ Returns server health status and basic information.
 - `GET /item/category/:category` - Get items by category
 
 ### Invoices
-- `POST /invoice/edit` - Create/update invoice
+- `POST /invoice/create` - Create invoice; server assigns the canonical tenant-scoped number (preferred)
+- `PUT /invoice/:invoiceId` - Update an invoice by ID within the authenticated merchant account
+- `POST /invoice/edit` - Deprecated migration route; include `invoiceId` to update. A submitted `number` without `invoiceId` is rejected with `409`; use `/invoice/create` for new invoices. Any submitted `number` is ignored.
 - `GET /invoice/all` - Get all invoices
 - `POST /invoice/send` - Send invoice via email
 - `GET /invoice/statistics` - Get invoice statistics
+
+### Invoice contract (current migration release)
+
+- The tenant/account is the authenticated user's `_id` (`merchant`). `organizationId` is not currently used to scope invoice data.
+- Invoice numbers use the format `INV-000001` and increase monotonically per merchant. The sequence does not reset each year. The server response is canonical; client-supplied numbers are ignored.
+- Number allocation uses an atomic per-merchant counter and a unique `{ merchant, number }` index. Allocation and invoice insertion are separate writes, so a failed insert may leave a gap; a number is never reused. A unique-index collision is retried with a new sequence value.
+- Create is not yet idempotent. A timeout followed by a repeated create request may create a second invoice with a different number; retry-safe idempotency is deferred to a later backend step.
+- Create and update both check that the referenced customer and every item belong to the authenticated merchant. Update is scoped by both invoice ID and merchant. The customer identity, invoice number, merchant, and payment relationship cannot be changed by the update endpoint.
+- For compatibility, this release still requires line subtotal, subtotal, discount, and total fields. They are not yet recalculated server-side. Do not treat this as the final accounting contract.
+- Before deploying, run `npm run migrate:invoice-number-indexes` in dry-run mode, review its output and resolve any duplicate `{ merchant, number }` records, then run it with `-- --apply`. Back up the database first. The migration creates the new compound index, seeds counters from existing `INV-<digits>` numbers, and removes the legacy number indexes.
+
+Create request example:
+
+```json
+{
+  "customer": "64a1b2c3d4e5f6a7b8c9d0e2",
+  "issued": "2026-12-04T00:00:00.000Z",
+  "due": "2027-01-03T00:00:00.000Z",
+  "items": [
+    { "item": "64a1b2c3d4e5f6a7b8c9d0e3", "quantity": 2, "subtotal": 300 }
+  ],
+  "subtotal": 300,
+  "discount": 15,
+  "total": 285
+}
+```
+
+The successful response contains `data.invoice.number` assigned by the server, for example `INV-000001`.
 
 ### Payments
 - `POST /payment/create` - Create payment

@@ -4,6 +4,7 @@
  */
 
 const { Invoice } = require('../../models/invoice');
+const { InvoiceCounter } = require('../../models/invoiceCounter');
 const BaseRepository = require('./baseRepository');
 
 class InvoiceRepository extends BaseRepository {
@@ -25,50 +26,47 @@ class InvoiceRepository extends BaseRepository {
     });
   }
 
-  /**
-   * Find invoice by number and merchant
-   * @param {string} number - Invoice number
-   * @param {string} merchantId - Merchant ID
-   * @returns {Promise<Object>} Invoice document
-   */
-  async findByNumberAndMerchant(number, merchantId) {
-    return await this.findOne({
-      number,
-      merchant: merchantId
-    });
+  async allocateNextNumber(merchantId) {
+    // The counter increment is atomic per merchant. The bounded retry handles
+    // two requests racing to create the first counter document for an account.
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        const counter = await InvoiceCounter.findOneAndUpdate(
+          { merchant: merchantId },
+          { $inc: { sequence: 1 } },
+          { upsert: true, new: true, setDefaultsOnInsert: false }
+        );
+
+        if (!counter || !Number.isSafeInteger(counter.sequence) || counter.sequence < 1) {
+          throw new Error('Invoice number sequence is outside the supported range');
+        }
+
+        return `INV-${String(counter.sequence).padStart(6, '0')}`;
+      } catch (error) {
+        if (error.code !== 11000 || attempt === 4) {
+          throw error;
+        }
+      }
+    }
+
+    throw new Error('Unable to allocate invoice number');
   }
 
-  /**
-   * Create or update invoice
-   * @param {Object} invoiceData - Invoice data
-   * @returns {Promise<Object>} Created/updated invoice
-   */
-  async upsert(invoiceData) {
-    const { number, customer, merchant } = invoiceData;
+  async createForMerchant(invoiceData) {
+    return this.model.create(invoiceData);
+  }
 
-    const query = { number, customer, merchant };
-    const updateData = {
-      $set: {
-        number: invoiceData.number,
-        customer: invoiceData.customer,
-        issued: invoiceData.issued,
-        due: invoiceData.due,
-        items: invoiceData.items,
-        subtotal: invoiceData.subtotal,
-        discount: invoiceData.discount,
-        total: invoiceData.total,
-        payment: invoiceData.payment,
-        merchant: invoiceData.merchant
-      }
-    };
+  async updateForMerchant(invoiceId, merchantId, invoiceData) {
+    const { number, merchant, payment, ...editableData } = invoiceData;
+    return this.model.findOneAndUpdate(
+      { _id: invoiceId, merchant: merchantId },
+      { $set: editableData },
+      { new: true, runValidators: true }
+    );
+  }
 
-    const options = {
-      upsert: true,
-      new: true,
-      runValidators: true
-    };
-
-    return await this.model.findOneAndUpdate(query, updateData, options);
+  async findByIdAndMerchant(invoiceId, merchantId) {
+    return this.model.findOne({ _id: invoiceId, merchant: merchantId });
   }
 
   /**
@@ -76,26 +74,30 @@ class InvoiceRepository extends BaseRepository {
    * @param {string} paymentId - Payment ID
    * @returns {Promise<Object>} Invoice with populated customer and items
    */
-  async findForPdfGeneration(paymentId) {
+  async findForPdfGeneration(paymentId, merchantId) {
     const { Payment } = require('../../models/payment');
 
-    const payment = await Payment.findOne({ _id: paymentId })
-      .populate({
-        path: "invoice",
-        model: "Invoice",
-        populate: [
-          {
-            path: "customer",
-            model: "Customer",
-          },
-          {
-            path: "items.item",
-            model: "Item",
-          },
-        ],
-      });
+    const payment = await Payment.findOne({ _id: paymentId, merchant: merchantId }).select('invoice');
+    if (!payment || !payment.invoice) {
+      return null;
+    }
 
-    return payment ? payment.invoice : null;
+    const invoice = await this.model.findOne({
+      _id: payment.invoice,
+      merchant: merchantId,
+    }).populate([
+      { path: 'customer', model: 'Customer' },
+      { path: 'items.item', model: 'Item' },
+    ]);
+
+    if (!invoice || !invoice.customer || String(invoice.customer.merchant) !== String(merchantId)) {
+      return null;
+    }
+
+    const itemsAreOwned = invoice.items.every((line) => (
+      line.item && String(line.item.merchant) === String(merchantId)
+    ));
+    return itemsAreOwned ? invoice : null;
   }
 
   /**
@@ -104,8 +106,18 @@ class InvoiceRepository extends BaseRepository {
    * @returns {Promise<Object>} Statistics object
    */
   async getStatistics(merchantId) {
+    const mongoose = require('mongoose');
     const pipeline = [
-      { $match: { merchant: require('mongoose').Types.ObjectId(merchantId) } },
+      { $match: { merchant: new mongoose.Types.ObjectId(merchantId) } },
+      {
+        $lookup: {
+          from: 'payments',
+          localField: '_id',
+          foreignField: 'invoice',
+          as: 'paymentRecord',
+        },
+      },
+      { $unwind: { path: '$paymentRecord', preserveNullAndEmptyArrays: true } },
       {
         $group: {
           _id: null,
@@ -114,8 +126,19 @@ class InvoiceRepository extends BaseRepository {
           paidAmount: {
             $sum: {
               $cond: [
-                { $ifNull: ['$payment', false] },
-                '$total',
+                { $eq: ['$paymentRecord.status', 'completed'] },
+                {
+                  $ifNull: [
+                    {
+                      $cond: [
+                        { $gt: [{ $ifNull: ['$paymentRecord.amount_paid', 0] }, 0] },
+                        '$paymentRecord.amount_paid',
+                        '$paymentRecord.amount',
+                      ],
+                    },
+                    '$total',
+                  ],
+                },
                 0
               ]
             }
@@ -123,7 +146,7 @@ class InvoiceRepository extends BaseRepository {
           pendingAmount: {
             $sum: {
               $cond: [
-                { $ifNull: ['$payment', true] },
+                { $ne: ['$paymentRecord.status', 'completed'] },
                 '$total',
                 0
               ]
