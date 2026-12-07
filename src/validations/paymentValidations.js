@@ -19,7 +19,7 @@ const createSchema = Joi.object({
       'number.min': 'Amount must be greater than 0'
     }),
 
-  currency: Joi.string().trim().length(3).uppercase().default('USD')
+  currency: Joi.string().trim().length(3).uppercase().optional()
     .messages({
       'string.length': 'Currency must be exactly 3 characters',
       'string.uppercase': 'Currency must be uppercase'

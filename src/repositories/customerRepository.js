@@ -57,7 +57,7 @@ class CustomerRepository extends BaseRepository {
    */
   async getStatistics(merchantId) {
     const pipeline = [
-      { $match: { merchant: require('mongoose').Types.ObjectId(merchantId) } },
+      { $match: { merchant: new (require('mongoose').Types.ObjectId)(merchantId) } },
       {
         $group: {
           _id: null,

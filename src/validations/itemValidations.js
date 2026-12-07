@@ -18,7 +18,10 @@ const createSchema = Joi.object({
       'string.max': 'Description cannot exceed 500 characters'
     }),
 
-  price: Joi.number().min(0).precision(2).required()
+  price: Joi.alternatives().try(
+    Joi.string().max(32).pattern(/^\d+(\.\d{1,6})?$/),
+    Joi.number().min(0).max(1000000000000).precision(6)
+  ).required()
     .messages({
       'number.base': 'Price must be a number',
       'number.min': 'Price cannot be negative'
@@ -43,18 +46,21 @@ const updateSchema = Joi.object({
     .messages({
       'string.min': 'Item name must be at least 2 characters',
       'string.max': 'Item name cannot exceed 100 characters'
-    }),
-
+  }),
   description: Joi.string().trim().max(500).optional()
     .messages({
       'string.max': 'Description cannot exceed 500 characters'
     }),
 
-  price: Joi.number().min(0).precision(2).optional()
+  price: Joi.alternatives().try(
+    Joi.string().max(32).pattern(/^\d+(\.\d{1,6})?$/),
+    Joi.number().min(0).max(1000000000000).precision(6)
+  ).optional()
     .messages({
       'number.base': 'Price must be a number',
       'number.min': 'Price cannot be negative'
-    }),
+  }),
+  taxRateBps: Joi.number().integer().min(0).max(10000).optional(),
 
   category: Joi.string().trim().min(2).max(50).optional()
     .messages({

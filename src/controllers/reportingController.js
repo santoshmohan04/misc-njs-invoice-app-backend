@@ -6,8 +6,9 @@ const { authenticate } = require('../middlewares/authenticate');
 const { authorizePermissions } = require('../middlewares/authorization');
 const validate = require('../middlewares/validate');
 const asyncHandler = require('../helpers/asyncHandler');
+const Logger = require('../utils/logger');
 const { sendSuccess, sendError } = require('../helpers/responseHelper');
-const { paginationSchema, dateFilterSchema } = require('../validations/commonValidations');
+const { dateFilterSchema, reportQuerySchema } = require('../validations/commonValidations');
 
 router.get('/invoice-aging', authenticate, authorizePermissions('invoice:read'), validate(dateFilterSchema, 'query'), asyncHandler(async (req, res) => {
   const data = await ReportingService.invoiceAging(req.user._id, req.query);
@@ -16,7 +17,7 @@ router.get('/invoice-aging', authenticate, authorizePermissions('invoice:read'),
 
 router.get('/revenue', authenticate, authorizePermissions('payment:read'), validate(dateFilterSchema, 'query'), asyncHandler(async (req, res) => {
   const data = await ReportingService.revenueAnalytics(req.user._id, req.query);
-  return sendSuccess(res, { revenue: data[0] || { totalRevenue: 0, count: 0, avgTicketSize: 0 } }, 'Revenue analytics generated');
+  return sendSuccess(res, { revenueByCurrency: data }, 'Revenue analytics generated');
 }));
 
 router.get('/payments', authenticate, authorizePermissions('payment:read'), validate(dateFilterSchema, 'query'), asyncHandler(async (req, res) => {
@@ -24,7 +25,7 @@ router.get('/payments', authenticate, authorizePermissions('payment:read'), vali
   return sendSuccess(res, { statuses: data }, 'Payment analytics generated');
 }));
 
-router.get('/top-customers', authenticate, authorizePermissions('customer:read'), validate(paginationSchema, 'query'), asyncHandler(async (req, res) => {
+router.get('/top-customers', authenticate, authorizePermissions('customer:read'), validate(reportQuerySchema, 'query'), asyncHandler(async (req, res) => {
   const data = await ReportingService.topCustomers(req.user._id, req.query);
   return sendSuccess(res, { customers: data }, 'Top customers fetched');
 }));
@@ -34,13 +35,14 @@ router.get('/monthly-trends', authenticate, authorizePermissions('payment:read')
   return sendSuccess(res, { trends: data }, 'Monthly trends generated');
 }));
 
-router.get('/outstanding-balances', authenticate, authorizePermissions('invoice:read'), asyncHandler(async (req, res) => {
-  const data = await ReportingService.outstandingBalances(req.user._id);
-  return sendSuccess(res, { outstanding: data[0] || { outstandingTotal: 0, invoices: 0 } }, 'Outstanding balances generated');
+router.get('/outstanding-balances', authenticate, authorizePermissions('invoice:read'), validate(dateFilterSchema, 'query'), asyncHandler(async (req, res) => {
+  const data = await ReportingService.outstandingBalances(req.user._id, req.query);
+  return sendSuccess(res, { outstandingByCurrency: data }, 'Outstanding balances generated');
 }));
 
 router.use((err, req, res, next) => {
-  return sendError(res, err.message, err.statusCode || 500);
+  Logger.error('Reporting request failed', { errorName: err.name, errorCode: err.code, correlationId: req.context?.correlationId });
+  return sendError(res, 'Reporting request failed', err.statusCode || 500, { code: 'REPORTING_FAILED' });
 });
 
 module.exports = router;

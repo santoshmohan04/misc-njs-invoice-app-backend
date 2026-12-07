@@ -8,7 +8,6 @@ const mongoose = require('mongoose');
 const helmet = require('helmet');
 const cors = require('cors');
 const compression = require('compression');
-const morgan = require('morgan');
 const cookieParser = require('cookie-parser');
 const swaggerUi = require('swagger-ui-express');
 const config = require('./config/config');
@@ -20,7 +19,6 @@ const {
   helmetOptions,
   corsOptions,
   compressionOptions,
-  morganFormat,
 } = require('./config/security');
 
 // Create Express application
@@ -90,14 +88,6 @@ const configureMiddleware = () => {
   // Uses 'combined' format in production (includes IP, user-agent) and
   // 'dev' format in development (concise, coloured output).
   // -----------------------------------------------------------------------
-  app.use(
-    morgan(morganFormat, {
-      stream: {
-        // Route morgan output through the existing Winston logger
-        write: (message) => Logger.http(message.trim()),
-      },
-    })
-  );
 
   // Body parsing middleware
   app.use(express.urlencoded({ extended: true }));
@@ -106,18 +96,6 @@ const configureMiddleware = () => {
 
   // View Engine
   app.engine('html', require('ejs').renderFile);
-
-  // Response-time logging (complements morgan with Winston-level detail)
-  app.use((req, res, next) => {
-    const start = Date.now();
-
-    res.on('finish', () => {
-      const duration = Date.now() - start;
-      Logger.logRequest(req, res, duration);
-    });
-
-    next();
-  });
 
   Logger.info('Middleware configured');
 };

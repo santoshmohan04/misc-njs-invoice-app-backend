@@ -1,6 +1,8 @@
 const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY || '');
 const { ProcessedWebhookEvent } = require('../../models/processedWebhookEvent');
 const paymentRepository = require('../repositories/paymentRepository');
+const invoiceRepository = require('../repositories/invoiceRepository');
+const AuditService = require('./auditService');
 const Logger = require('../utils/logger');
 
 class StripeWebhookService {
@@ -45,12 +47,17 @@ class StripeWebhookService {
       return;
     }
 
-    await paymentRepository.updateById(paymentId, {
+    const payment = await paymentRepository.updateById(paymentId, {
       status: 'completed',
       stripePaymentIntentId: paymentIntent.id,
       lastWebhookEventId: eventId,
       processedAt: new Date(),
+      paid_on: new Date(),
     });
+    if (payment) {
+      const invoice = await invoiceRepository.markPaidFromPayment(payment.invoice, payment.merchant, payment.merchant);
+      if (invoice) await AuditService.logDurably({ actorId: payment.merchant, action: 'invoice.paid', entityType: 'invoice', entityId: payment.invoice.toString(), metadata: { from: 'issued', to: 'paid', reason: 'Stripe payment completed' } });
+    }
   }
 
   static async handlePaymentIntentFailed(paymentIntent, eventId) {

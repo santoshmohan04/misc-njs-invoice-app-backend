@@ -8,7 +8,6 @@ const InvoiceSchema = new Schema({
         type: String,
         trim: true,
         required: true,
-        unique: true,
         minlength: 8
     },
     merchant: {
@@ -46,35 +45,65 @@ const InvoiceSchema = new Schema({
                 message: '{VALUE} is not an integer value'
             }
         },
-        subtotal: {
-            min: 0,
-            type: Number,
+        unitPrice: {
+            type: Schema.Types.Decimal128,
             required: true,
-        }
+            min: 0,
+        },
+        subtotal: {
+            type: Schema.Types.Decimal128,
+            required: true,
+        },
+        discount: { type: Schema.Types.Decimal128, required: true, default: '0' },
+        taxableAmount: { type: Schema.Types.Decimal128, required: true, default: '0' },
+        taxRateBps: { type: Number, required: true, min: 0, max: 10000, default: 0 },
+        taxAmount: { type: Schema.Types.Decimal128, required: true, default: '0' },
+        descriptionSnapshot: { type: String, trim: true, maxlength: 500, default: '' },
     }],
     subtotal: {
-        min: 0,
-        type: Number,
+        type: Schema.Types.Decimal128,
         required: true,
     },
     discount: {
-        min: 0,
-        type: Number,
+        type: Schema.Types.Decimal128,
         required: true,
     },
+    tax: { type: Schema.Types.Decimal128, required: true, default: '0' },
     total: {
-        min: 0,
-        type: Number,
+        type: Schema.Types.Decimal128,
         required: true,
     },
-    payment: {
-        type: Schema.ObjectId,
-        ref: 'Payment',
-        required: false,
-    }
+    currency: { type: String, required: true, uppercase: true, minlength: 3, maxlength: 3, default: 'USD' },
+    currencyPrecision: { type: Number, required: true, min: 0, max: 4, default: 2 },
+    status: {
+        type: String,
+        enum: ['draft', 'issued', 'paid', 'void', 'archived'],
+        required: true,
+        default: 'draft',
+        index: true,
+    },
+    snapshot: { type: Schema.Types.Mixed, default: undefined },
+    issuedSnapshot: { type: Schema.Types.Mixed, default: undefined },
+    statusHistory: [{
+        from: { type: String, required: true },
+        to: { type: String, required: true },
+        actorId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+        reason: { type: String, trim: true, maxlength: 500, default: '' },
+        changedAt: { type: Date, required: true, default: Date.now },
+    }],
+    archivedAt: { type: Date, default: null },
+    voidedAt: { type: Date, default: null },
+    createIdempotencyKey: { type: String, select: false },
+    createRequestHash: { type: String, select: false },
 })
 
-InvoiceSchema.index({number: 1, customer: 1}, {unique: true});
+InvoiceSchema.index({ merchant: 1, number: 1 }, { unique: true, name: 'merchant_1_number_1' });
+InvoiceSchema.index({ merchant: 1, createdAt: -1, _id: -1 }, { name: 'merchant_createdAt_id_desc' });
+InvoiceSchema.index({ merchant: 1, status: 1, issued: -1, _id: -1 }, { name: 'merchant_status_issued_id_desc' });
+InvoiceSchema.index(
+    { merchant: 1, createIdempotencyKey: 1 },
+    { unique: true, partialFilterExpression: { createIdempotencyKey: { $type: 'string' } }, name: 'merchant_1_createIdempotencyKey_1' }
+);
 
 InvoiceSchema.virtual('payment', {
     ref: Payment,
@@ -84,9 +113,24 @@ InvoiceSchema.virtual('payment', {
 });
 
 InvoiceSchema.methods.toJSON = function () {
-    const item = this;
-    const itemObject = item.toObject({ virtuals: true });
-    return _.pick(itemObject, ["_id", "number", "customer", "issued", "due", "items", "subtotal", "discount", "total", "payment"]);
+    const invoiceObject = this.toObject({ virtuals: true });
+    const decimalToString = (value) => (value == null ? null : value.toString());
+    for (const field of ['subtotal', 'discount', 'tax', 'total']) {
+        invoiceObject[field] = decimalToString(invoiceObject[field]);
+    }
+    invoiceObject.items = (invoiceObject.items || []).map((line) => ({
+        ...line,
+        unitPrice: decimalToString(line.unitPrice),
+        subtotal: decimalToString(line.subtotal),
+        discount: decimalToString(line.discount),
+        taxableAmount: decimalToString(line.taxableAmount),
+        taxAmount: decimalToString(line.taxAmount),
+    }));
+    return _.pick(invoiceObject, [
+        '_id', 'number', 'customer', 'issued', 'due', 'items', 'subtotal', 'discount', 'tax', 'total',
+        'currency', 'currencyPrecision', 'status', 'snapshot', 'issuedSnapshot', 'payment', 'createdAt', 'updatedAt',
+        'statusHistory', 'archivedAt', 'voidedAt',
+    ]);
 }
 
 const Invoice = mongoose.model('Invoice', InvoiceSchema, 'invoices')

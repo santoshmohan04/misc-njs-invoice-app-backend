@@ -134,11 +134,12 @@ const extractRefreshToken = (req) => {
  * @param {number} statusCode - HTTP status code
  * @returns {Object} Standardized error response
  */
-const createErrorResponse = (message, statusCode = 400) => {
+const createErrorResponse = (message, statusCode = 400, errors = null) => {
   return {
     success: false,
     message,
-    statusCode
+    statusCode,
+    errors,
   };
 };
 

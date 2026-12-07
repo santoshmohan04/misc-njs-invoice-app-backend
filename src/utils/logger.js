@@ -86,28 +86,39 @@ const logger = winston.createLogger({
   exitOnError: false,
 });
 
+const redact = (value) => {
+  if (!value || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(redact);
+  const safe = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (/(password|token|email|address|phone|amount|total|payload|body|secret|error|ip|useragent|invoiceData|paymentData|customer)/i.test(key)) continue;
+    safe[key] = redact(entry);
+  }
+  return safe;
+};
+
 /**
  * Logger instance with custom methods
  */
 class Logger {
   static error(message, meta = {}) {
-    logger.error(message, meta);
+    logger.error(message, redact(meta));
   }
 
   static warn(message, meta = {}) {
-    logger.warn(message, meta);
+    logger.warn(message, redact(meta));
   }
 
   static info(message, meta = {}) {
-    logger.info(message, meta);
+    logger.info(message, redact(meta));
   }
 
   static http(message, meta = {}) {
-    logger.http(message, meta);
+    logger.http(message, redact(meta));
   }
 
   static debug(message, meta = {}) {
-    logger.debug(message, meta);
+    logger.debug(message, redact(meta));
   }
 
   /**
@@ -117,16 +128,15 @@ class Logger {
    * @param {number} responseTime - Response time in ms
    */
   static logRequest(req, res, responseTime) {
-    const { method, url, ip } = req;
+    const { method, path } = req;
     const { statusCode } = res;
 
-    logger.http(`${method} ${url} ${statusCode} - ${responseTime}ms`, {
+    logger.http(`${method} ${path} ${statusCode} - ${responseTime}ms`, {
       method,
-      url,
+      path,
       statusCode,
       responseTime,
-      ip,
-      userAgent: req.get('User-Agent')
+      correlationId: req.context?.correlationId,
     });
   }
 
@@ -137,15 +147,14 @@ class Logger {
    */
   static logError(error, req = null) {
     const meta = {
-      message: error.message,
-      stack: error.stack,
-      name: error.name
+      name: error.name,
+      code: error.code,
     };
 
     if (req) {
-      meta.url = req.url;
+      meta.path = req.path;
       meta.method = req.method;
-      meta.ip = req.ip;
+      meta.correlationId = req.context?.correlationId;
       meta.userId = req.user ? req.user._id : null;
     }
 

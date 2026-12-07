@@ -10,6 +10,10 @@ const config = require('../config/config');
 const Logger = require('../utils/logger');
 const SessionService = require('./sessionService');
 const AuditService = require('./auditService');
+const { randomUUID, createHash } = require('crypto');
+const { verifyRefreshToken } = require('../utils/authUtils');
+
+const hashToken = (token) => createHash('sha256').update(token).digest('hex');
 
 /**
  * Authentication Service
@@ -23,14 +27,14 @@ class AuthService {
    */
   static async register(userData, req = null) {
     try {
-      Logger.info('User registration attempt', { email: userData.email });
+      Logger.info('User registration attempt');
 
       // Password hashing is handled by the user model pre-save middleware
       const user = await userRepository.create(userData);
 
       // Generate tokens
       const accessToken = generateAccessToken({ _id: user._id });
-      const refreshToken = generateRefreshToken({ _id: user._id });
+      const refreshToken = generateRefreshToken({ _id: user._id, jti: randomUUID() });
       const refreshExpiry = new Date(Date.now() + config.jwt.refreshExpirationMs);
       const sessionMeta = req
         ? {
@@ -47,25 +51,21 @@ class AuthService {
       await refreshTokenRepository.createToken({
         userId: user._id,
         token: refreshToken,
+        familyId: randomUUID(),
         expiresAt: refreshExpiry,
         revoked: false,
         ...sessionMeta,
       });
-
-      // Keep legacy refresh token entry during incremental migration.
-      await userRepository.addToken(user._id, 'refresh', refreshToken, refreshExpiry);
 
       await AuditService.log({
         actorId: user._id,
         action: 'auth.register',
         entityType: 'user',
         entityId: user._id.toString(),
-        metadata: { email: user.email },
-        ipAddress: sessionMeta.ipAddress || null,
-        userAgent: req ? req.get('User-Agent') : null,
+        metadata: {},
       });
 
-      Logger.info('User registered successfully', { userId: user._id, email: user.email });
+      Logger.info('User registered successfully', { userId: user._id });
 
       return createSuccessResponse({
         user: user.toJSON(),
@@ -74,7 +74,7 @@ class AuthService {
       }, 'User registered successfully');
 
     } catch (error) {
-      Logger.error('User registration failed', { error: error.message, email: userData.email });
+      Logger.error('User registration failed', { errorName: error.name, errorCode: error.code });
 
       if (error.code === 11000) { // Duplicate key error
         return createErrorResponse('Email already exists', 409);
@@ -91,13 +91,13 @@ class AuthService {
    */
   static async login(email, password, req = null) {
     try {
-      Logger.info('User login attempt', { email });
+      Logger.info('User login attempt');
 
       const user = await userRepository.findByCredentials(email, password);
 
       // Generate new tokens
       const accessToken = generateAccessToken({ _id: user._id });
-      const refreshToken = generateRefreshToken({ _id: user._id });
+      const refreshToken = generateRefreshToken({ _id: user._id, jti: randomUUID() });
       const refreshExpiry = new Date(Date.now() + config.jwt.refreshExpirationMs);
       const sessionMeta = req
         ? {
@@ -113,25 +113,21 @@ class AuthService {
       await refreshTokenRepository.createToken({
         userId: user._id,
         token: refreshToken,
+        familyId: randomUUID(),
         expiresAt: refreshExpiry,
         revoked: false,
         ...sessionMeta,
       });
-
-      // Keep legacy fallback until old token references are fully retired.
-      await userRepository.addToken(user._id, 'refresh', refreshToken, refreshExpiry);
 
       await AuditService.log({
         actorId: user._id,
         action: 'auth.login',
         entityType: 'user',
         entityId: user._id.toString(),
-        metadata: { email },
-        ipAddress: sessionMeta.ipAddress || null,
-        userAgent: req ? req.get('User-Agent') : null,
+        metadata: {},
       });
 
-      Logger.info('User logged in successfully', { userId: user._id, email });
+      Logger.info('User logged in successfully', { userId: user._id });
 
       return createSuccessResponse({
         user: user.toJSON(),
@@ -140,7 +136,7 @@ class AuthService {
       }, 'Login successful');
 
     } catch (error) {
-      Logger.error('User login failed', { error: error.message, email });
+      Logger.error('User login failed', { errorName: error.name, errorCode: error.code });
       return createErrorResponse(error.message, 401);
     }
   }
@@ -152,14 +148,21 @@ class AuthService {
    */
   static async refreshToken(refreshToken, req = null) {
     try {
-      Logger.info('Token refresh attempt');
-
-      const user = await userRepository.findByRefreshToken(refreshToken);
-
-      const tokenDoc = await refreshTokenRepository.findActiveToken(refreshToken);
-      if (!tokenDoc) {
-        return createErrorResponse('Invalid refresh token', 401);
+      const decoded = verifyRefreshToken(refreshToken);
+      if (decoded.type !== 'refresh') return createErrorResponse('Invalid refresh token', 401);
+      const tokenDoc = await refreshTokenRepository.findTokenForReuseDetection(refreshToken);
+      if (!tokenDoc || String(tokenDoc.userId) !== String(decoded._id)) return createErrorResponse('Invalid refresh token', 401);
+      if (tokenDoc.revoked) {
+        if (tokenDoc.familyId) {
+          await refreshTokenRepository.revokeFamilyForReuse(tokenDoc.familyId);
+          await refreshTokenRepository.revokeFamily(tokenDoc.familyId, 'refresh-token-reuse');
+        }
+        await AuditService.log({ actorId: tokenDoc.userId, action: 'auth.refresh_reuse', entityType: 'refresh_token', entityId: tokenDoc._id.toString(), metadata: {} });
+        return createErrorResponse('Refresh token reuse detected; sign in again', 401, { code: 'REFRESH_TOKEN_REUSE' });
       }
+      if (tokenDoc.expiresAt <= new Date()) return createErrorResponse('Invalid refresh token', 401);
+      const user = await userRepository.findById(decoded._id);
+      if (!user) return createErrorResponse('Invalid refresh token', 401);
 
       const incomingFingerprint = req ? SessionService.createFingerprint(req) : null;
       if (incomingFingerprint && tokenDoc.fingerprint && incomingFingerprint !== tokenDoc.fingerprint) {
@@ -168,17 +171,39 @@ class AuthService {
           tokenId: tokenDoc._id,
           ipAddress: req.ip,
         });
+        await refreshTokenRepository.revokeFamily(tokenDoc.familyId, 'fingerprint-mismatch');
         await refreshTokenRepository.revokeToken(refreshToken, { reason: 'fingerprint-mismatch' });
+        await AuditService.log({ actorId: user._id, action: 'auth.refresh_fingerprint_mismatch', entityType: 'refresh_token', entityId: tokenDoc._id.toString(), metadata: {} });
         return createErrorResponse('Invalid refresh token', 401);
       }
 
-      // Generate new access token
+      const nextRefreshToken = generateRefreshToken({ _id: user._id, jti: randomUUID() });
+      const nextTokenHash = hashToken(nextRefreshToken);
+      const familyId = tokenDoc.familyId || randomUUID();
+      const refreshExpiry = new Date(Date.now() + config.jwt.refreshExpirationMs);
+      await refreshTokenRepository.createToken({
+        userId: user._id,
+        token: nextRefreshToken,
+        tokenHash: nextTokenHash,
+        familyId,
+        parentTokenHash: tokenDoc.tokenHash || hashToken(refreshToken),
+        expiresAt: refreshExpiry,
+        revoked: false,
+        deviceInfo: req ? SessionService.getDeviceInfo(req) : tokenDoc.deviceInfo,
+        ipAddress: req ? SessionService.getIpAddress(req) : tokenDoc.ipAddress,
+        fingerprint: tokenDoc.fingerprint,
+      });
+      const consumed = await refreshTokenRepository.consumeForRotation(tokenDoc._id, nextTokenHash, familyId);
+      if (!consumed) {
+        await refreshTokenRepository.revokeFamily(familyId, 'refresh-token-reuse');
+        await refreshTokenRepository.revokeFamilyForReuse(familyId);
+        await AuditService.log({ actorId: user._id, action: 'auth.refresh_reuse', entityType: 'refresh_token', entityId: tokenDoc._id.toString(), metadata: { concurrent: true } });
+        return createErrorResponse('Refresh token reuse detected; sign in again', 401, { code: 'REFRESH_TOKEN_REUSE' });
+      }
+
       const newAccessToken = generateAccessToken({ _id: user._id });
-
-      // Persist the new access token so auth middleware can validate it
       await userRepository.addToken(user._id, 'auth', newAccessToken);
-
-      await refreshTokenRepository.updateById(tokenDoc._id, { lastUsedAt: new Date() });
+      await userRepository.removeToken(user._id, refreshToken);
 
       Logger.info('Token refreshed successfully', { userId: user._id });
 
@@ -187,13 +212,14 @@ class AuthService {
         action: 'auth.refresh',
         entityType: 'refresh_token',
         entityId: tokenDoc._id.toString(),
-        metadata: {},
-        ipAddress: req ? req.ip : null,
-        userAgent: req ? req.get('User-Agent') : null,
+        metadata: { rotated: true },
       });
 
       return createSuccessResponse({
-        accessToken: newAccessToken
+        accessToken: newAccessToken,
+        refreshToken: nextRefreshToken,
+        tokenType: 'Bearer',
+        expiresIn: config.jwt.accessExpirationMs / 1000,
       }, 'Token refreshed successfully');
 
     } catch (error) {
@@ -230,8 +256,6 @@ class AuthService {
         entityType: 'user',
         entityId: userId.toString(),
         metadata: {},
-        ipAddress: req ? req.ip : null,
-        userAgent: req ? req.get('User-Agent') : null,
       });
 
       return createSuccessResponse(null, 'Logged out successfully');
@@ -265,8 +289,6 @@ class AuthService {
         entityType: 'user',
         entityId: userId.toString(),
         metadata: {},
-        ipAddress: req ? req.ip : null,
-        userAgent: req ? req.get('User-Agent') : null,
       });
 
       return createSuccessResponse(null, 'Logged out from all devices successfully');

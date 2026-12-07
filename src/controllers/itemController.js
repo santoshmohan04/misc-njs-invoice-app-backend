@@ -65,7 +65,8 @@ router.post('/create', authenticate, validate(createSchema), asyncHandler(async 
   const itemData = {
     name: req.body.name,
     description: req.body.description,
-    price: req.body.price,
+    price: String(req.body.price),
+    taxRateBps: req.body.taxRateBps,
     category: req.body.category,
     quantity: req.body.quantity,
   };
@@ -73,7 +74,7 @@ router.post('/create', authenticate, validate(createSchema), asyncHandler(async 
   const result = await ItemService.create(itemData, req.user._id);
 
   if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+    return sendError(res, result.message, result.statusCode, result.errors);
   }
 
   sendSuccess(res, result.data, result.message, 201);
@@ -122,7 +123,7 @@ router.get('/all', authenticate, asyncHandler(async (req, res) => {
   const result = await ItemService.getAll(req.user._id, options);
 
   if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+    return sendError(res, result.message, result.statusCode, result.errors);
   }
 
   sendSuccess(res, result.data, result.message);
@@ -163,7 +164,7 @@ router.get('/:id', authenticate, asyncHandler(async (req, res) => {
   const result = await ItemService.getById(req.params.id, req.user._id);
 
   if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+    return sendError(res, result.message, result.statusCode, result.errors);
   }
 
   sendSuccess(res, result.data, result.message);
@@ -212,7 +213,8 @@ router.put('/:id', authenticate, validate(updateSchema), asyncHandler(async (req
   const updateData = {
     name: req.body.name,
     description: req.body.description,
-    price: req.body.price,
+    price: req.body.price === undefined ? undefined : String(req.body.price),
+    taxRateBps: req.body.taxRateBps,
     category: req.body.category,
     quantity: req.body.quantity,
   };
@@ -220,7 +222,7 @@ router.put('/:id', authenticate, validate(updateSchema), asyncHandler(async (req
   const result = await ItemService.update(req.params.id, updateData, req.user._id);
 
   if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+    return sendError(res, result.message, result.statusCode, result.errors);
   }
 
   sendSuccess(res, result.data, result.message);
@@ -256,7 +258,7 @@ router.delete('/:id', authenticate, asyncHandler(async (req, res) => {
   const result = await ItemService.delete(req.params.id, req.user._id);
 
   if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+    return sendError(res, result.message, result.statusCode, result.errors);
   }
 
   sendSuccess(res, result.data, result.message);
@@ -322,7 +324,7 @@ router.get('/search', authenticate, asyncHandler(async (req, res) => {
   const result = await ItemService.search(searchTerm, req.user._id, options);
 
   if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+    return sendError(res, result.message, result.statusCode, result.errors);
   }
 
   sendSuccess(res, result.data, result.message);
@@ -378,7 +380,7 @@ router.get('/category/:category', authenticate, asyncHandler(async (req, res) =>
   const result = await ItemService.getByCategory(req.params.category, req.user._id, options);
 
   if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+    return sendError(res, result.message, result.statusCode, result.errors);
   }
 
   sendSuccess(res, result.data, result.message);

@@ -11,10 +11,16 @@ const RefreshTokenSchema = new Schema(
     },
     token: {
       type: String,
-      required: true,
-      unique: true,
-      index: true,
+      required: false,
+      select: false,
     },
+    tokenHash: { type: String, required: false, select: false },
+    familyId: { type: String, required: false, index: true },
+    parentTokenHash: { type: String, default: null, select: false },
+    replacedByHash: { type: String, default: null, select: false },
+    reusedAt: { type: Date, default: null },
+    revokedAt: { type: Date, default: null },
+    revokeReason: { type: String, default: null },
     expiresAt: {
       type: Date,
       required: true,
@@ -48,6 +54,7 @@ const RefreshTokenSchema = new Schema(
 );
 
 RefreshTokenSchema.index({ userId: 1, revoked: 1, createdAt: -1 });
+RefreshTokenSchema.index({ tokenHash: 1 }, { unique: true, partialFilterExpression: { tokenHash: { $type: 'string' } }, name: 'refresh_token_hash_unique' });
 RefreshTokenSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 const RefreshToken = mongoose.model('RefreshToken', RefreshTokenSchema, 'refresh_tokens');

@@ -71,7 +71,7 @@ router.post('/create', authenticate, validate(createSchema), asyncHandler(async 
   const result = await CustomerService.create(customerData, req.user._id);
 
   if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+    return sendError(res, result.message, result.statusCode, result.errors);
   }
 
   sendSuccess(res, result.data, result.message, 201);
@@ -120,7 +120,7 @@ router.get('/all', authenticate, asyncHandler(async (req, res) => {
   const result = await CustomerService.getAll(req.user._id, options);
 
   if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+    return sendError(res, result.message, result.statusCode, result.errors);
   }
 
   sendSuccess(res, result.data, result.message);
@@ -161,7 +161,7 @@ router.get('/:id', authenticate, asyncHandler(async (req, res) => {
   const result = await CustomerService.getById(req.params.id, req.user._id);
 
   if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+    return sendError(res, result.message, result.statusCode, result.errors);
   }
 
   sendSuccess(res, result.data, result.message);
@@ -217,7 +217,7 @@ router.put('/:id', authenticate, validate(updateSchema), asyncHandler(async (req
   const result = await CustomerService.update(req.params.id, updateData, req.user._id);
 
   if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+    return sendError(res, result.message, result.statusCode, result.errors);
   }
 
   sendSuccess(res, result.data, result.message);
@@ -253,7 +253,7 @@ router.delete('/:id', authenticate, asyncHandler(async (req, res) => {
   const result = await CustomerService.delete(req.params.id, req.user._id);
 
   if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+    return sendError(res, result.message, result.statusCode, result.errors);
   }
 
   sendSuccess(res, result.data, result.message);
@@ -294,7 +294,7 @@ router.get('/statistics/overview', authenticate, asyncHandler(async (req, res) =
   const result = await CustomerService.getStatistics(req.user._id);
 
   if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+    return sendError(res, result.message, result.statusCode, result.errors);
   }
 
   sendSuccess(res, result.data, result.message);

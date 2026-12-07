@@ -73,7 +73,7 @@ router.post('/create', authenticate, validate(createSchema), asyncHandler(async 
   const result = await PaymentService.create(paymentData, req.user._id);
 
   if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+    return sendError(res, result.message, result.statusCode, result.errors);
   }
 
   sendSuccess(res, result.data, result.message, 201);
@@ -122,7 +122,7 @@ router.get('/all', authenticate, asyncHandler(async (req, res) => {
   const result = await PaymentService.getAll(req.user._id, options);
 
   if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+    return sendError(res, result.message, result.statusCode, result.errors);
   }
 
   sendSuccess(res, result.data, result.message);
@@ -163,7 +163,7 @@ router.get('/:id', authenticate, asyncHandler(async (req, res) => {
   const result = await PaymentService.getById(req.params.id, req.user._id);
 
   if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+    return sendError(res, result.message, result.statusCode, result.errors);
   }
 
   sendSuccess(res, result.data, result.message);
@@ -224,7 +224,7 @@ router.put('/:id/status', authenticate, asyncHandler(async (req, res) => {
   const result = await PaymentService.updateStatus(req.params.id, status, req.user._id);
 
   if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+    return sendError(res, result.message, result.statusCode, result.errors);
   }
 
   sendSuccess(res, result.data, result.message);
@@ -281,7 +281,7 @@ router.post('/:id/process', authenticate, validate(processSchema), asyncHandler(
   const result = await PaymentService.processPayment(req.params.id, paymentMethod, req.user._id);
 
   if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+    return sendError(res, result.message, result.statusCode, result.errors);
   }
 
   sendSuccess(res, result.data, result.message);
@@ -325,7 +325,7 @@ router.get('/statistics/overview', authenticate, asyncHandler(async (req, res) =
   const result = await PaymentService.getStatistics(req.user._id);
 
   if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+    return sendError(res, result.message, result.statusCode, result.errors);
   }
 
   sendSuccess(res, result.data, result.message);
@@ -382,7 +382,7 @@ router.get('/status/:status', authenticate, asyncHandler(async (req, res) => {
   const result = await PaymentService.getByStatus(req.params.status, req.user._id, options);
 
   if (!result.success) {
-    return sendError(res, result.message, result.statusCode);
+    return sendError(res, result.message, result.statusCode, result.errors);
   }
 
   sendSuccess(res, result.data, result.message);

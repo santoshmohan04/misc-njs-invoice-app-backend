@@ -8,6 +8,20 @@
 
 const rateLimit = require('express-rate-limit');
 
+const sendRateLimitError = (res, retryAfter, message) => {
+  res.setHeader('Retry-After', String(retryAfter));
+  return res.status(429).json({
+    success: false,
+    code: 'RATE_LIMITED',
+    message,
+    statusCode: 429,
+    meta: {
+      timestamp: new Date().toISOString(),
+      correlationId: res.getHeader('x-correlation-id') || null,
+    },
+  });
+};
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -131,6 +145,7 @@ const corsOptions = {
     'x-auth',
     'X-Refresh-Token',
     'x-refresh-token',
+    'Idempotency-Key',
   ],
   exposedHeaders: [
     'RateLimit-Limit',
@@ -140,6 +155,9 @@ const corsOptions = {
     'x-auth',
     'X-Refresh-Token',
     'x-refresh-token',
+    'X-Correlation-ID',
+    'X-API-Version',
+    'Deprecation',
   ],
   maxAge: 600, // 10 minutes pre-flight cache
 };
@@ -162,6 +180,7 @@ const apiRateLimitOptions = {
   },
   standardHeaders: true,  // Emit RateLimit-* headers (RFC 6585)
   legacyHeaders: false,   // Suppress deprecated X-RateLimit-* headers
+  handler: (req, res) => sendRateLimitError(res, Math.ceil(apiRateLimitOptions.windowMs / 1000), 'Too many requests. Please try again later.'),
 };
 
 /**
@@ -185,6 +204,7 @@ const authRateLimitOptions = {
   },
   standardHeaders: true,
   legacyHeaders: false,
+  handler: (req, res) => sendRateLimitError(res, Math.ceil(authWindowMs / 1000), 'Too many authentication attempts. Please try again later.'),
 };
 
 const userRateLimitOptions = {
@@ -210,6 +230,25 @@ const userRateLimitOptions = {
 const apiRateLimiter = rateLimit(apiRateLimitOptions);
 const authRateLimiter = rateLimit(authRateLimitOptions);
 const userRateLimiter = rateLimit(userRateLimitOptions);
+const registrationRateLimiter = rateLimit({
+  windowMs: authWindowMs, max: authMaxRequests, standardHeaders: true, legacyHeaders: false,
+  handler: (req, res) => sendRateLimitError(res, Math.ceil(authWindowMs / 1000), 'Too many registration attempts.'),
+});
+const refreshRateLimiter = rateLimit({
+  windowMs: authWindowMs, max: 30, standardHeaders: true, legacyHeaders: false,
+  handler: (req, res) => sendRateLimitError(res, Math.ceil(authWindowMs / 1000), 'Too many refresh attempts.'),
+});
+const recoveryRateLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000, max: 5, standardHeaders: true, legacyHeaders: false,
+  handler: (req, res) => sendRateLimitError(res, 3600, 'Too many recovery attempts.'),
+});
+const invoiceSendRateLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: (req, res) => sendRateLimitError(res, 3600, 'Too many invoice send attempts. Try again later.'),
+});
 
 // ---------------------------------------------------------------------------
 // Compression
@@ -258,6 +297,10 @@ module.exports = {
   apiRateLimiter,
   authRateLimiter,
   userRateLimiter,
+  registrationRateLimiter,
+  refreshRateLimiter,
+  recoveryRateLimiter,
+  invoiceSendRateLimiter,
   apiRateLimitOptions,
   authRateLimitOptions,
   userRateLimitOptions,

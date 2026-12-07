@@ -2,6 +2,10 @@ const { AuditLog } = require('../../models/auditLog');
 const Logger = require('../utils/logger');
 
 class AuditService {
+  static async logDurably(entry) {
+    return AuditLog.create(entry);
+  }
+
   static async log(entry) {
     try {
       setImmediate(async () => {
