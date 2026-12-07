@@ -2,7 +2,7 @@
 
 ## Purpose and status
 
-This plan maps mobile client requirements to backend code. Steps 1-11 now have source implementations, while step 12 has a documented staged rollout and migration tooling. Item-price, auth-token, invoice-number, and reliability migrations, deployment, owner sign-off, and runtime/integration verification remain pending. The API retains `GET /api/invoice/all` and `POST /api/invoice/send`; invoice writes prefer `POST /api/invoice/create` and `PUT /api/invoice/:invoiceId`, with a deprecated `POST /api/invoice/edit` adapter.
+This plan maps mobile client requirements to the current backend source. Implementation paths for steps 2-11 are present; step 1 records proposed contract decisions but still needs owner agreement. Step 12 has rollout and migration tooling, but item-price, auth-token, invoice-number, and reliability migrations have not been run. Deployment, owner sign-off, and runtime/integration verification remain pending. These statements describe this checkout, not a deployed environment. The API retains `GET /api/invoice/all` and `POST /api/invoice/send`; invoice writes prefer `POST /api/invoice/create` and `PUT /api/invoice/:invoiceId`, with deprecated `POST /api/invoice/edit` compatibility.
 
 For the existing single-merchant data model, use the authenticated user's `_id` as the tenant key (`merchant`). If the product intends multiple users to share one account, agree on the canonical tenant identifier before implementing tenant-scoped indexes or authorization.
 
@@ -16,9 +16,9 @@ For the existing single-merchant data model, use the authenticated user's `_id` 
 2. New invoice numbers use `INV-000001` format and a monotonically increasing per-merchant sequence that does not reset by year.
 3. An atomic counter increment reserves each number. Gaps are allowed if invoice insertion fails; numbers are never reused. A unique `{ merchant, number }` index is the final collision guard. This uses the plan's atomic-allocation fallback rather than requiring multi-document transactions for number allocation.
 4. `POST /api/invoice/create` creates and returns the canonical number. `PUT /api/invoice/:invoiceId` updates an invoice scoped to the authenticated merchant. `POST /api/invoice/edit` is a migration adapter; it requires `invoiceId` for updates and rejects a client-supplied number without an ID. Submitted number is never used as an update key.
-5. Publish the contract in `src/docs/API.md`, Swagger schemas, and controller route docs. Other contract decisions from later steps (accounting, lifecycle, pagination, errors/versioning) remain open and must not be inferred from this numbering contract.
+5. Publish the proposed contract in `src/docs/API.md`, Swagger schemas, and controller route docs. Those source documents are not evidence of external owner approval or deployment.
 
-**Acceptance status:** route and schema documentation is updated. Coordinate tenant semantics and the migration/release sequence with the backend owner before production rollout.
+**Acceptance status:** route and schema documentation is updated. Tenant semantics and the migration/release sequence still require backend/client owner approval before production rollout.
 
 **Acceptance:** backend and mobile owners approve example requests/responses and migration sequencing.
 
@@ -86,19 +86,19 @@ For the existing single-merchant data model, use the authenticated user's `_id` 
 
 ### 7. Formalize invoice lifecycle and immutable history
 
-**Status: implemented in source; existing records need rollout inventory and runtime verification.**
+**Status: implemented in source; existing records need rollout inventory and runtime verification. The client invoice form is reported to block issued-invoice edits; client source is outside this repository and this was not independently verified.**
 
 1. Statuses are `draft`, `issued`, `paid`, `void`, and `archived`. Partial payments are not supported. First successful provider acceptance moves draft to issued; payment completion moves issued to paid. Draft/issued can be voided or archived; paid can only be archived; void can be archived; archived is terminal. Refunds do not rewrite paid history.
 2. Drafts may be edited. Once an issued snapshot has been frozen, accounting fields cannot be edited even if provider acceptance is uncertain. Issued/paid values are retained for history; corrections require void/archive and a separate replacement invoice process.
 3. `DELETE /api/invoice/:invoiceId` archives; no hard delete is exposed. `PATCH /api/invoice/:invoiceId/status` supports void/archive with an optional reason.
-4. Invoice document status history records actor, transition, reason, and timestamp in the same MongoDB document update. Durable audit log events are also written for user-initiated transitions and payment completion.
+4. Invoice document status history records actor, transition, reason, and timestamp in the same MongoDB document update. Durable audit log events are also written for user-initiated transitions and payment completion. The active-delivery check and status update are separate operations, so a send/archive race is still possible and should be closed with an atomic claim or transaction before relying on this as a strict invariant.
 5. Draft save captures a customer/item snapshot; first send freezes `issuedSnapshot`. PDF/export reads the frozen snapshot.
 
 **Acceptance status:** transitions and snapshot restrictions are present. Existing statusless records need an inventory review; no status backfill is automatic because old sent state cannot be inferred reliably.
 
 ### 8. Add paginated invoice list and detail APIs
 
-**Status: implemented in source; query performance and client adoption remain pending.**
+**Status: implemented in source; query performance and deployed-contract verification remain pending. The client now reports bounded pagination/detail/status API support, not independently verified in this repository.**
 
 1. `GET /api/invoice/all` now uses bounded `limit` (1–100) and `skip` (max 10000); it supports text search, status, issue-date range, and allow-listed sort fields/order.
 2. List rows are compact and include customer, payment, and latest delivery summaries. Pagination returns `limit`, `skip`, `total`, and `hasMore`.
@@ -125,7 +125,7 @@ For the existing single-merchant data model, use the authenticated user's `_id` 
 **Status: implemented in source and API documentation; accounting/date data review remains pending.**
 
 1. Date filters are UTC instants with a maximum 366-day range; omitted ranges default to the most recent 366 days. Revenue dates use `paid_on`, then `processedAt`, then legacy `createdAt`; monthly trends group by UTC month.
-2. Revenue includes completed payments; payment analytics include all statuses; invoice aging includes issued invoices and uses issue date for filtering and elapsed UTC days past due for buckets; outstanding includes issued invoices; top customers includes draft/issued/paid invoices and excludes void/archived.
+2. Revenue includes completed payments; payment analytics include all statuses; invoice aging includes issued invoices and uses issue date for filtering and elapsed UTC days past due for buckets; outstanding includes issued invoices; top customers excludes void/archived invoices (and can include legacy invoices without a status).
 3. Reports group by currency and never convert or sum across currencies. Top customer totals are split per currency.
 
 **Acceptance status:** implemented; confirm definitions with product/accounting owners and inspect legacy payment timestamps/currency values.
@@ -137,7 +137,7 @@ For the existing single-merchant data model, use the authenticated user's `_id` 
 1. `X-Correlation-ID` is the single public request identifier. The server validates or generates it, echoes it, and includes it in response metadata and request logs. Responses include `X-API-Version: 1`.
 2. Error envelopes have stable top-level `code` plus compatible `message`; unspecified errors use `HTTP_<status>`.
 3. General request logs omit IP, user-agent, query string, request body, and error message. Logger metadata redacts keys associated with credentials, personal data, and money.
-4. `/api` is v1; breaking contracts will use `/api/v2`. The policy is at least 90 days' notice before an announced endpoint sunset. The legacy `/invoice/edit` route sends a `Deprecation` header.
+4. `/api` currently emits `X-API-Version: 1`; a future `/api/v2` breaking-change route family is a documented policy, not implemented. The 90-day notice period is also a policy, not automatically enforced. The legacy `/invoice/edit` route sends `Deprecation: true` and a successor `Link` header; no sunset date is set.
 5. Limits and `Retry-After` behavior are documented: general 100/15m, login/register 5/15m, refresh 30/15m, recovery 5/hour, send 10/hour per IP.
 
 **Acceptance status:** source contracts are present. Verify reverse-proxy behavior, log sinks, and actual rate-limit handling in deployment.
@@ -150,7 +150,7 @@ For the existing single-merchant data model, use the authenticated user's `_id` 
 2. Run dry-runs and back up before applying item-price, invoice-number, and reliability-index migrations. Add the scoped number index/counters while old code remains; deploy the new code; then remove legacy number indexes. Run the auth-token hash migration after the new code is live so old token records remain readable through the transition.
 3. Roll out API/client changes in staging, then a small production cohort, then general availability. Existing fields/routes remain compatible during transition; no destructive data migration should precede backup and owner review.
 4. This implementation uses staged deployment rather than a runtime feature-flag framework. Rollback after per-tenant duplicate invoice numbers exist is forward-only; retain the pre-migration database backup and old application artifact.
-5. Monitor duplicate-key errors, idempotency conflicts, delivery outcomes/unknowns, refresh reuse events, rate limits, report currency groups, and list latency.
+5. Monitor duplicate-key errors, idempotency conflicts, delivery outcomes/unknowns, refresh reuse events, rate limits, report currency groups, and list latency. No monitoring dashboards or alert rules are included in this change set.
 
 **Acceptance status:** scripts are idempotent/read-only by default and rollout policy is documented. No migration has been run and no deployment metrics are available.
 

@@ -125,7 +125,7 @@ Returns server health status and basic information.
 - Revenue uses payment `paid_on`, then `processedAt`, then `createdAt` for legacy records; completed payments only. Monthly trends group in UTC.
 - Payment analytics use the same date basis and include all payment statuses.
 - Invoice aging uses invoice `issued` date for the requested range, includes issued invoices only, and buckets outstanding balances by UTC elapsed days past `due`.
-- Outstanding balance includes issued invoices only. Top customers groups invoice totals by currency, includes drafts/issued/paid invoices, and excludes void/archived invoices.
+- Outstanding balance includes issued invoices only. Top customers groups invoice totals by currency, excludes void/archived invoices, and can include legacy records without a status until those records are reviewed.
 - Aggregates are returned separately by currency. The API does not convert or sum currencies.
 
 ### Versioning and deprecation

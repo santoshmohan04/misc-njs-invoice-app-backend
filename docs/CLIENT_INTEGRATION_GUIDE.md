@@ -2,35 +2,41 @@
 
 ## Purpose and status
 
-This guide records the client compatibility work reported by the user and the client changes that remain dependent on future backend contracts. The client repository is outside this workspace, so the reported implementation has not been independently verified here.
+This guide records client work reported by the user and integration work that remains. The client repository is outside this workspace, so the reported implementation has not been independently verified here.
 
-Steps 1-11 of the [Backend Change Plan](./BACKEND_CHANGE_PLAN.md) now have source implementations. Item price, auth token, invoice number, and reliability migrations plus deployment remain pending. The client implementation summary below was supplied by the user and has not been independently verified against the client repository.
+Backend source paths for steps 2-11 of the [Backend Change Plan](./BACKEND_CHANGE_PLAN.md) are present; proposed contract decisions in step 1 still need owner agreement. Item price, auth token, invoice number, and reliability migrations plus deployment remain pending. The client implementation summary below was supplied by the user and has not been independently verified against the client repository.
 
 ## Client work reported as implemented
 
-These items are recorded from the client implementation summary supplied by the user:
+These items are recorded from the client implementation summary supplied by the user. They describe reported client work, not changes verified in this backend checkout:
 
 - SecureStore persistence and legacy-session migration are retained.
 - Refresh parsing accepts snake_case and camelCase token fields. It avoids a duplicate refresh when another request has already updated the access token and preserves the session on network failures.
 - Logout sends the refresh token and clears local credentials even if the logout request fails.
 - API response parsing supports both `data` and `responseBody` envelopes.
-- Invoice requests keep the legacy fields currently expected by the backend. The unsupported `Idempotency-Key` header was removed. Drafts retain a local ID, but retries are not guaranteed idempotent by the current backend.
-- The local draft ID remains client-local. The new backend update contract needs the persisted invoice `_id` returned by create; a draft ID is not an invoice ID.
+- Invoice creation uses `POST /invoice/create`; edits use `PUT /invoice/:invoiceId`. Requests contain customer, dates, item IDs, quantities, and discount; prices and totals are left to the server.
+- Create requests persist an idempotency key and reuse it when retrying an identical payload. The form displays the server-assigned invoice number after saving.
+- Invoice lists request bounded pagination. The client also reports API support for invoice detail, delivery history, and void/archive status actions.
+- Invoice types use decimal-string amounts and the backend lifecycle statuses. The form prevents editing issued invoices.
+- SecureStore persistence and legacy-session migration are retained. Refresh parsing accepts snake_case and camelCase token fields, avoids a redundant refresh if another request updated the access token, and preserves the session on network failures.
+- Logout sends the refresh token and clears local credentials even if the request fails. API envelope parsing accepts both `data` and `responseBody`.
 - Password values are preserved exactly. Email and name remain trimmed; backend normalization rules have not been confirmed.
 
 ## Deferred until backend support is deployed
 
-The client should not assume these behaviors from the current API:
+The client/backend integration is still incomplete or deployment-dependent:
 
-- Refresh-token rotation/reuse handling and reset/verification routes until the auth token migration and release are confirmed.
-- Paginated/searchable/filterable invoice lists and lifecycle actions until the invoice release is confirmed.
+- Refresh-token rotation/reuse handling and reset/verification routes until the auth-token migration and release are confirmed.
+- The client has reported pagination and lifecycle API integration, but requests cannot rely on the new behavior until the invoice migrations and backend release are confirmed.
+- Issued snapshot preview/export and delivery-state UI remain pending until the final deployed response details are confirmed.
 - Stable error codes, `X-Correlation-ID`, `X-API-Version`, and deprecation headers until the release is confirmed.
+- Client send idempotency and retry behavior have not been reported as implemented; the backend still requires an idempotency key for send.
 
-The client may keep its existing local draft recovery and compatibility handling, but must not assume the newer source contracts are deployed until the backend owner confirms the migrations and release.
+The backend contracts described here are implemented in source only. The client must not assume they are deployed until the backend owner confirms the required migrations and release.
 
-## Client changes required for the new invoice routes
+## Invoice contract cross-check for the reported client changes
 
-After item-price, invoice-number, and reliability migrations are applied and the server release is confirmed (run auth-token cleanup after the new server code is live):
+The client changes reported above align with these backend source routes and rules. They can be enabled against production only after item-price, invoice-number, and reliability migrations are applied and the server release is confirmed (run auth-token cleanup after the new server code is live):
 
 - Create invoices with `POST /api/invoice/create`; treat `data.invoice._id` and `data.invoice.number` as server-issued values.
 - Update an invoice with `PUT /api/invoice/{invoiceId}` using the server-issued invoice `_id`, not the client-local draft ID or invoice number.
@@ -46,7 +52,7 @@ After item-price, invoice-number, and reliability migrations are applied and the
 - Responses include `X-API-Version: 1`; errors include top-level `code`; `X-Correlation-ID` is echoed for diagnostics. Reports use UTC date semantics and return values grouped by currency.
 - Customer and item references must belong to the authenticated merchant. The customer cannot be changed through the update route in this release.
 
-## Changes to make when the backend contract is ready
+## Remaining client work when the backend release is ready
 
 ### 1. Authentication and sessions
 
@@ -56,19 +62,17 @@ After item-price, invoice-number, and reliability migrations are applied and the
 - Keep sending the current refresh token on logout; clear local credentials whether or not the network request succeeds.
 - Add password reset and email verification UI using the deployed routes; verification is informative and does not gate login in this release.
 
-### 2. Invoice create/edit
+### 2. Invoice create/edit and export
 
-- Use the new create and ID-based update routes once the backend release is confirmed. During migration, keep any local draft ID separate from server invoice `_id`.
-- Stop treating a local number as canonical and display the number returned by the backend.
-- Use returned decimal strings and currency precision for display; avoid converting money to binary floating-point before formatting.
-- Continue using the local draft ID for local recovery; separately store server invoice `_id` and an idempotency key for each logical create/send operation.
-- Use the immutable `issuedSnapshot` for issued invoice preview/export. Avoid local catalog/customer values for issued records.
+- The create/update routes, server-assigned number display, decimal-string types, create-key persistence, and issued-invoice form lock are reported as implemented. Verify them against the deployed release.
+- Continue keeping local draft IDs distinct from server invoice `_id` values.
+- Wire issued invoice preview/export to the immutable `issuedSnapshot`; this client work remains pending.
 
 ### 3. Invoice lists and delivery
 
-- Switch to bounded page requests using the published pagination metadata and filter/sort parameters; render compact relation summaries.
-- Keep delivery state separate from payment state. Show `sent` only when the backend reports provider acceptance.
-- On send timeout, retry with the same key for the identical request or query delivery history. Do not resend with a new key while an attempt is active or outcome is unknown.
+- Bounded pagination, invoice detail, delivery history, and void/archive API support are reported as implemented. Confirm paging/filter DTOs against the deployed contract.
+- Delivery-state UI remains pending. Keep delivery state separate from payment state and show `sent` only when the backend reports provider acceptance.
+- Send requires an idempotency key. Add send-key persistence and retry behavior before enabling sends against the new contract; on timeout, retry the same key for the identical request or query delivery history. Do not resend with a new key while an attempt is active or outcome is unknown.
 
 ### 4. Money, dates, errors, and reporting
 
@@ -94,28 +98,29 @@ After item-price, invoice-number, and reliability migrations are applied and the
 - [x] Refresh supports snake_case/camelCase token fields, avoids redundant refreshes, and preserves sessions on network failures.
 - [x] Logout sends the refresh token and clears local credentials even if the request fails.
 - [x] API envelope handling accepts `data` and `responseBody`.
-- [x] Invoice requests retain legacy backend fields; unsupported idempotency header removed; drafts keep a local ID.
+- [x] Invoice create/update use server routes; requests send inputs rather than authoritative prices/totals; create retry reuses a persisted key.
+- [x] Server invoice number is displayed after create; invoice types use decimal-string amounts and lifecycle statuses; issued invoice form editing is blocked.
+- [x] Invoice pagination and API support for detail, delivery history, and void/archive status changes are reported as implemented.
 - [x] Password input is preserved exactly; email/name trimming remains.
 
 These checks record the supplied implementation report and are not independently verified against the client source in this repository.
 
-### Deferred integration work
+### Reported as pending or deployment-gated
 
-- [ ] Adopt server-assigned invoice numbers and server-calculated accounting values after migration/deployment confirmation.
+- [ ] Confirm all new invoice calls against the deployed backend and completed migrations.
 - [ ] Use server snapshots for issued invoice display/export after deployment confirmation.
-- [ ] Add idempotency keys for create/send after deployment confirmation.
+- [ ] Add persisted idempotency keys and safe retry handling for invoice send.
 - [ ] Integrate refresh-token rotation and reuse handling after deployment confirmation.
-- [ ] Switch invoice lists to backend pagination/search/filter/sort after deployment confirmation.
-- [ ] Display backend delivery states separately from payment state after deployment confirmation.
+- [ ] Complete delivery-state UI separately from payment state after deployment confirmation.
 - [ ] Adopt stable backend error codes, `X-Correlation-ID`, and `X-API-Version` after deployment confirmation.
-- [ ] Adopt invoice detail, archive/void lifecycle, reset/verification UI, and per-currency reporting semantics after deployment confirmation.
+- [ ] Add reset/verification UI and confirm per-currency reporting semantics after deployment confirmation.
 
 ## Contract decisions still required
 
 Backend and client owners need to agree on:
 
 - Client adoption of the implemented response shape, decimal representation, currency precision, fixed discount/tax rules, and rounding.
-- Client adoption of the implemented idempotency header, 24-hour generic retention, duplicate-body conflict, and in-progress response.
+- Client send-key persistence/retry behavior and adoption of the 24-hour generic retention, duplicate-body conflict, and in-progress response.
 - Refresh response DTO, token rotation/reuse response, and logout semantics.
 - Pagination format, metadata, search/filter fields, and allowed sort keys.
 - Client adoption of delivery states, retry behavior, and `GET /api/invoice/:invoiceId/delivery`; operator reconciliation for `outcome_unknown` is not yet exposed as an API.
