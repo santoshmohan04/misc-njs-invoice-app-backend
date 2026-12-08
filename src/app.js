@@ -43,7 +43,7 @@ app.disable('x-powered-by');
 const connectDatabase = async () => {
   try {
     await mongoose.connect(config.database.url, config.database.options);
-    Logger.info('MongoDB Connected', { url: config.database.url });
+    Logger.info('MongoDB Connected successfully');
   } catch (error) {
     Logger.error('MongoDB Connection Error', { error: error.message });
     process.exit(1);
