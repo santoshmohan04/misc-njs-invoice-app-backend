@@ -48,7 +48,7 @@ class InvoiceService {
 
       const [customer, merchant] = await Promise.all([
         customerRepository.findOne({ _id: invoiceData.customer, merchant: merchantId }),
-        User.findById(merchantId).select('base_currency'),
+        User.findById(merchantId).select('base_currency name company email phone address'),
       ]);
       if (!customer) {
         return createErrorResponse('Customer not found', 404);
@@ -76,13 +76,20 @@ class InvoiceService {
         invoiceNumber: null,
         currency: accounting.currency,
         currencyPrecision: accounting.currencyPrecision,
+        merchant: {
+          name: merchant.name || '',
+          company: merchant.company || '',
+          email: merchant.email || '',
+          phone: merchant.phone || '',
+          address: merchant.address || '',
+        },
         customer: {
           id: String(customer._id),
           name: customer.name,
           company: customer.company || '',
           email: customer.email,
           phone: customer.phone,
-          addresses: customer.addresses || [],
+          addresses: [...(customer.addresses || [])],
         },
         items: accounting.lines,
         totals: accounting.totals,
@@ -131,6 +138,9 @@ class InvoiceService {
           ...calculatedFields,
           snapshot: { ...snapshot },
         });
+        if (!invoice) {
+          return createErrorResponse('Invoice changed; reload and retry', 409, { code: 'INVOICE_UPDATE_CONFLICT' });
+        }
         action = 'invoice.update';
       } else {
         // The counter is atomic per merchant. Unique-index collisions with
@@ -340,8 +350,9 @@ class InvoiceService {
 
       const precision = snapshot.currencyPrecision;
       const money = (value) => formatCurrency(value, snapshot.currency, precision);
-      document.fontSize(20).text(user.company || user.name, { continued: false });
-      document.fontSize(10).text(user.address || '').text(user.phone || '').text(user.email || '');
+      const merchant = snapshot.merchant;
+      document.fontSize(20).text(merchant?.company || merchant?.name || 'Business details unavailable (legacy invoice)', { continued: false });
+      document.fontSize(10).text(merchant?.address || '').text(merchant?.phone || '').text(merchant?.email || '');
       document.moveDown();
       document.fontSize(18).text(`Invoice ${snapshot.invoiceNumber || invoice.number}`);
       document.fontSize(10)
@@ -356,21 +367,23 @@ class InvoiceService {
         .text(snapshot.customer.email)
         .text((snapshot.customer.addresses || []).join(', '));
       document.moveDown();
-      document.fontSize(10).text('Item', 48, document.y, { width: 215, continued: false });
+      document.fontSize(10).text('Item', 48, document.y, { width: 175, continued: false });
       const headingY = document.y - 12;
-      document.text('Qty', 265, headingY, { width: 40, align: 'right' });
-      document.text('Unit price', 310, headingY, { width: 75, align: 'right' });
-      document.text('Tax', 390, headingY, { width: 55, align: 'right' });
-      document.text('Total', 450, headingY, { width: 95, align: 'right' });
+      document.text('Qty', 225, headingY, { width: 30, align: 'right' });
+      document.text('Unit price', 258, headingY, { width: 65, align: 'right' });
+      document.text('Discount', 326, headingY, { width: 65, align: 'right' });
+      document.text('Tax', 394, headingY, { width: 65, align: 'right' });
+      document.text('Total', 462, headingY, { width: 83, align: 'right' });
       document.moveDown(0.5);
       for (const line of snapshot.items) {
         if (document.y > 700) document.addPage();
         const rowY = document.y;
-        document.text(`${line.name}${line.description ? ` - ${line.description}` : ''}`, 48, rowY, { width: 210 });
-        document.text(String(line.quantity), 265, rowY, { width: 40, align: 'right' });
-        document.text(money(line.unitPrice), 310, rowY, { width: 75, align: 'right' });
-        document.text(money(line.taxAmount), 390, rowY, { width: 55, align: 'right' });
-        document.text(money(line.total), 450, rowY, { width: 95, align: 'right' });
+        document.text(`${line.name}${line.description ? ` - ${line.description}` : ''}`, 48, rowY, { width: 172 });
+        document.text(String(line.quantity), 225, rowY, { width: 30, align: 'right' });
+        document.text(money(line.unitPrice), 258, rowY, { width: 65, align: 'right' });
+        document.text(money(line.discount), 326, rowY, { width: 65, align: 'right' });
+        document.text(money(line.taxAmount), 394, rowY, { width: 65, align: 'right' });
+        document.text(money(line.total), 462, rowY, { width: 83, align: 'right' });
         document.moveDown(0.8);
       }
       document.moveDown();
@@ -579,7 +592,7 @@ class InvoiceService {
       const snapshot = invoice.issuedSnapshot || invoice.snapshot || this.createLegacySnapshot(invoice);
       const frozenInvoice = invoice.issuedSnapshot
         ? invoice
-        : await invoiceRepository.freezeIssuedSnapshot(invoice._id, merchantId, snapshot);
+        : await invoiceRepository.freezeIssuedSnapshot(invoice._id, merchantId, snapshot, invoice.snapshot);
       if (!frozenInvoice) {
         delivery = await invoiceRepository.updateDelivery(delivery._id, merchantId, {
           status: 'failed',

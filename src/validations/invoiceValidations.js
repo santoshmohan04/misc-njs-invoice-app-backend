@@ -9,7 +9,7 @@ const invoiceFields = {
   items: Joi.array().items(
     Joi.object({
       item: Joi.string().pattern(objectIdPattern).message('Invalid ObjectId for item').required(),
-      quantity: Joi.number().integer().min(0).max(1000000).required(),
+      quantity: Joi.number().integer().min(1).max(1000000).required(),
       subtotal: Joi.alternatives().try(
         Joi.number().min(0).max(1000000000000),
         Joi.string().max(32).pattern(/^\d+(\.\d+)?$/)

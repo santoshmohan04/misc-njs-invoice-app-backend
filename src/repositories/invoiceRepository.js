@@ -151,9 +151,9 @@ class InvoiceRepository extends BaseRepository {
     return this.model.findOne({ merchant: merchantId, createIdempotencyKey: key }).select('+createRequestHash');
   }
 
-  async freezeIssuedSnapshot(invoiceId, merchantId, snapshot) {
+  async freezeIssuedSnapshot(invoiceId, merchantId, snapshot, expectedSnapshot) {
     return this.model.findOneAndUpdate(
-      { _id: invoiceId, merchant: merchantId, status: { $in: ['draft', null] }, issuedSnapshot: { $exists: false } },
+      { _id: invoiceId, merchant: merchantId, status: { $in: ['draft', null] }, issuedSnapshot: { $exists: false }, snapshot: expectedSnapshot ?? null },
       { $set: { issuedSnapshot: snapshot } },
       { new: true }
     );

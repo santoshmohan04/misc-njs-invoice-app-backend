@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 const { Invoice } = require('../models/invoice');
 const { Payment } = require('../models/payment');
+const invoiceRepository = require('../src/repositories/invoiceRepository');
 
 describe('Invoice payment population', () => {
   test('returns the linked payment and null when no payment exists', async () => {
@@ -16,6 +17,7 @@ describe('Invoice payment population', () => {
       amount_paid: 0,
       amount_due: 10,
     });
+
     const find = Payment.find.bind(Payment);
     jest.spyOn(Payment, 'find').mockImplementation((...args) => {
       const query = find(...args);
@@ -29,4 +31,15 @@ describe('Invoice payment population', () => {
     expect(invoices[0].toJSON().payment.status).toBe('pending');
     expect(invoices[1].toJSON().payment).toBeNull();
   });
+});
+
+test('freezing requires the draft snapshot read by the sender and no prior issued snapshot', async () => {
+  const snapshot = { totals: { total: '20.90' } };
+  const findOneAndUpdate = jest.spyOn(Invoice, 'findOneAndUpdate').mockResolvedValue(null);
+  await invoiceRepository.freezeIssuedSnapshot('invoice-id', 'merchant-id', snapshot, snapshot);
+  expect(findOneAndUpdate).toHaveBeenCalledWith(
+    expect.objectContaining({ snapshot, issuedSnapshot: { $exists: false } }),
+    { $set: { issuedSnapshot: snapshot } },
+    { new: true },
+  );
 });
