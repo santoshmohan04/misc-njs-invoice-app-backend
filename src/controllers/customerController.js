@@ -66,6 +66,7 @@ router.post('/create', authenticate, validate(createSchema), asyncHandler(async 
     email: req.body.email,
     phone: req.body.phone,
     address: req.body.address,
+    addresses: req.body.addresses,
   };
 
   const result = await CustomerService.create(customerData, req.user._id);
@@ -212,6 +213,7 @@ router.put('/:id', authenticate, validate(updateSchema), asyncHandler(async (req
     email: req.body.email,
     phone: req.body.phone,
     address: req.body.address,
+    addresses: req.body.addresses,
   };
 
   const result = await CustomerService.update(req.params.id, updateData, req.user._id);

@@ -25,10 +25,12 @@ class CustomerService {
         return createErrorResponse('Customer with this email already exists', 409);
       }
 
-      // Set merchant ID
-      customerData.merchant = merchantId;
-
-      const customer = await customerRepository.create(customerData);
+      const { address, ...data } = customerData;
+      const customer = await customerRepository.create({
+        ...data,
+        ...(data.addresses === undefined && address !== undefined ? { addresses: [address] } : {}),
+        merchant: merchantId,
+      });
 
       await AuditService.log({
         actorId: merchantId,
@@ -130,7 +132,17 @@ class CustomerService {
         }
       }
 
-      const customer = await customerRepository.updateById(customerId, updateData, {
+      const { address, addresses, ...data } = updateData;
+      const existingAddresses = existingCustomer.addresses ?? [];
+      const persistedAddresses = addresses !== undefined
+        ? addresses
+        : address !== undefined
+          ? [address, ...existingAddresses.slice(1)]
+          : undefined;
+      const customer = await customerRepository.updateById(customerId, {
+        ...data,
+        ...(persistedAddresses !== undefined ? { addresses: persistedAddresses } : {}),
+      }, {
         new: true,
         runValidators: true
       });

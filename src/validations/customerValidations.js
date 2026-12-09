@@ -26,13 +26,22 @@ const createSchema = Joi.object({
       'string.max': 'Phone number cannot exceed 20 characters'
     }),
 
-  address: Joi.string().trim().min(10).max(500).required()
+  address: Joi.string().trim().min(10).max(500)
     .messages({
       'string.empty': 'Address is required',
       'string.min': 'Address must be at least 10 characters',
       'string.max': 'Address cannot exceed 500 characters'
-    })
-});
+    }),
+
+  addresses: Joi.array().items(
+    Joi.string().trim().min(10).max(500)
+      .messages({
+        'string.empty': 'Address is required',
+        'string.min': 'Address must be at least 10 characters',
+        'string.max': 'Address cannot exceed 500 characters'
+      })
+  ).min(1)
+}).or('address', 'addresses');
 
 // Update customer schema (all fields optional for partial updates)
 const updateSchema = Joi.object({
@@ -57,7 +66,15 @@ const updateSchema = Joi.object({
     .messages({
       'string.min': 'Address must be at least 10 characters',
       'string.max': 'Address cannot exceed 500 characters'
-    })
+    }),
+
+  addresses: Joi.array().items(
+    Joi.string().trim().min(10).max(500)
+      .messages({
+        'string.min': 'Address must be at least 10 characters',
+        'string.max': 'Address cannot exceed 500 characters'
+      })
+  ).min(1).optional()
 }).min(1).messages({
   'object.min': 'At least one field must be provided for update'
 });
