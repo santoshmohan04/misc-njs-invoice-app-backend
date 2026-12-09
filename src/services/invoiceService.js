@@ -12,7 +12,14 @@ const Logger = require('../utils/logger');
 const storage = require('../config/storage');
 const AuditService = require('./auditService');
 const IdempotencyService = require('./idempotencyService');
-const { calculateInvoice, toDecimal128, formatCurrency } = require('../utils/money');
+const {
+  calculateInvoice,
+  toDecimal128,
+  formatCurrency,
+  toMinorUnits,
+  fromMinorUnits,
+  getCurrencyPrecision,
+} = require('../utils/money');
 
 class InvoiceService {
   /**
@@ -389,38 +396,71 @@ class InvoiceService {
   }
 
   static createLegacySnapshot(invoice) {
+    const currency = invoice.currency || 'USD';
+    const precision = Number.isInteger(invoice.currencyPrecision)
+      ? invoice.currencyPrecision
+      : getCurrencyPrecision(currency);
+    const amountString = (value) => (value == null ? '0' : String(value));
+    const subtotalMinor = toMinorUnits(amountString(invoice.subtotal), precision, 'subtotal');
+    const discountMinor = toMinorUnits(amountString(invoice.discount), precision, 'discount');
+    const taxableSubtotalMinor = subtotalMinor > discountMinor ? subtotalMinor - discountMinor : 0n;
+    const items = (invoice.items || []).map((line) => {
+      const quantity = Number(line.quantity || 0);
+      const subtotalMinorForLine = line.subtotal == null
+        ? 0n
+        : toMinorUnits(amountString(line.subtotal), precision, 'line subtotal');
+      const unitPriceMinor = line.unitPrice != null
+        ? toMinorUnits(amountString(line.unitPrice), precision, 'unit price')
+        : (quantity > 0 ? subtotalMinorForLine / BigInt(quantity) : 0n);
+      const grossMinor = line.subtotal == null ? unitPriceMinor * BigInt(quantity) : subtotalMinorForLine;
+      const discountMinorForLine = line.discount == null
+        ? 0n
+        : toMinorUnits(amountString(line.discount), precision, 'line discount');
+      const taxableMinor = line.taxableAmount == null
+        ? (grossMinor > discountMinorForLine ? grossMinor - discountMinorForLine : 0n)
+        : toMinorUnits(amountString(line.taxableAmount), precision, 'taxable amount');
+      const taxMinor = line.taxAmount == null
+        ? 0n
+        : toMinorUnits(amountString(line.taxAmount), precision, 'line tax');
+      return {
+        itemId: line.item?._id ? String(line.item._id) : '',
+        name: line.descriptionSnapshot || 'Item',
+        description: line.descriptionSnapshot || '',
+        quantity,
+        unitPrice: fromMinorUnits(unitPriceMinor, precision),
+        subtotal: fromMinorUnits(grossMinor, precision),
+        discount: fromMinorUnits(discountMinorForLine, precision),
+        taxableAmount: fromMinorUnits(taxableMinor, precision),
+        taxRateBps: line.taxRateBps || 0,
+        taxAmount: fromMinorUnits(taxMinor, precision),
+        total: fromMinorUnits(taxableMinor + taxMinor, precision),
+      };
+    });
+    const taxMinor = invoice.tax == null
+      ? items.reduce((sum, line) => sum + toMinorUnits(line.taxAmount, precision, 'tax'), 0n)
+      : toMinorUnits(amountString(invoice.tax), precision, 'tax');
+    const totalMinor = invoice.total == null ? taxableSubtotalMinor + taxMinor : toMinorUnits(amountString(invoice.total), precision, 'total');
+
     return {
       version: 1,
       invoiceNumber: invoice.number,
-      currency: invoice.currency || 'USD',
-      currencyPrecision: invoice.currencyPrecision || 2,
+      currency,
+      currencyPrecision: precision,
       customer: {
-        id: String(invoice.customer._id),
-        name: invoice.customer.name,
-        company: invoice.customer.company || '',
-        email: invoice.customer.email,
-        phone: invoice.customer.phone,
-        addresses: invoice.customer.addresses || [],
+        id: invoice.customer?._id ? String(invoice.customer._id) : '',
+        name: 'Customer details unavailable (legacy invoice)',
+        company: '',
+        email: '',
+        phone: '',
+        addresses: [],
       },
-      items: invoice.items.map((line) => ({
-        itemId: String(line.item._id),
-        name: line.item.name,
-        description: line.item.description || '',
-        quantity: line.quantity,
-        unitPrice: String(line.unitPrice || line.subtotal || '0'),
-        subtotal: String(line.subtotal || '0'),
-        discount: String(line.discount || '0'),
-        taxableAmount: String(line.taxableAmount || line.subtotal || '0'),
-        taxRateBps: line.taxRateBps || 0,
-        taxAmount: String(line.taxAmount || '0'),
-        total: String(line.total || line.subtotal || '0'),
-      })),
+      items,
       totals: {
-        subtotal: String(invoice.subtotal || '0'),
-        discount: String(invoice.discount || '0'),
-        taxableSubtotal: String(invoice.subtotal || '0'),
-        tax: String(invoice.tax || '0'),
-        total: String(invoice.total || '0'),
+        subtotal: fromMinorUnits(subtotalMinor, precision),
+        discount: fromMinorUnits(discountMinor, precision),
+        taxableSubtotal: fromMinorUnits(taxableSubtotalMinor, precision),
+        tax: fromMinorUnits(taxMinor, precision),
+        total: fromMinorUnits(totalMinor, precision),
       },
     };
   }

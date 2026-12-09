@@ -167,4 +167,100 @@ describe('InvoiceService create and update', () => {
     expect(result.statusCode).toBe(404);
     expect(invoiceRepository.createForMerchant).not.toHaveBeenCalled();
   });
+
+  test('stores backend-calculated line tax and fixed invoice discount in snapshots', async () => {
+    const data = { ...invoiceData(), discount: '1.00' };
+    Item.find.mockReturnValue({
+      select: jest.fn().mockResolvedValue([{
+        _id: itemId,
+        name: 'Consulting',
+        description: 'Hourly service',
+        price: '10.00',
+        taxRateBps: 1000,
+      }]),
+    });
+
+    await InvoiceService.createOrUpdate(data, merchantId, null, 'invoice-taxed-001');
+
+    expect(invoiceRepository.createForMerchant).toHaveBeenCalledWith(expect.objectContaining({
+      snapshot: expect.objectContaining({
+        items: [expect.objectContaining({
+          unitPrice: '10.00',
+          subtotal: '20.00',
+          discount: '1.00',
+          taxableAmount: '19.00',
+          taxRateBps: 1000,
+          taxAmount: '1.90',
+          total: '20.90',
+        })],
+        totals: {
+          subtotal: '20.00',
+          discount: '1.00',
+          taxableSubtotal: '19.00',
+          tax: '1.90',
+          total: '20.90',
+        },
+      }),
+    }));
+  });
+});
+
+describe('InvoiceService legacy PDF snapshots', () => {
+  test('does not use populated live customer or catalogue values', () => {
+    const snapshot = InvoiceService.createLegacySnapshot({
+      number: 'INV-000002',
+      currency: 'USD',
+      currencyPrecision: 2,
+      customer: { _id: customerId, name: 'Changed customer', email: 'current@example.test', addresses: ['Current address'] },
+      subtotal: '20.00',
+      discount: '1.00',
+      tax: '1.90',
+      total: '20.90',
+      items: [{
+        item: { _id: itemId, name: 'Changed catalogue item', price: '99.00' },
+        quantity: 2,
+        unitPrice: '10.00',
+        subtotal: '20.00',
+        discount: '1.00',
+        taxableAmount: '19.00',
+        taxRateBps: 1000,
+        taxAmount: '1.90',
+      }],
+    });
+
+    expect(snapshot.customer.name).toBe('Customer details unavailable (legacy invoice)');
+    expect(snapshot.customer.addresses).toEqual([]);
+    expect(snapshot.items[0]).toMatchObject({
+      name: 'Item',
+      unitPrice: '10.00',
+      subtotal: '20.00',
+      taxableAmount: '19.00',
+      taxAmount: '1.90',
+      total: '20.90',
+    });
+    expect(snapshot.totals).toEqual({
+      subtotal: '20.00',
+      discount: '1.00',
+      taxableSubtotal: '19.00',
+      tax: '1.90',
+      total: '20.90',
+    });
+  });
+
+  test('preserves zero-decimal currency precision when the snapshot is missing', () => {
+    const snapshot = InvoiceService.createLegacySnapshot({
+      number: 'INV-000003',
+      currency: 'JPY',
+      currencyPrecision: 0,
+      subtotal: '1000',
+      discount: '0',
+      tax: '80',
+      total: '1080',
+      items: [{ quantity: 1, unitPrice: '1000', subtotal: '1000', taxRateBps: 800, taxAmount: '80' }],
+    });
+
+    expect(snapshot.currencyPrecision).toBe(0);
+    expect(snapshot.items[0].unitPrice).toBe('1000');
+    expect(snapshot.totals.total).toBe('1080');
+  });
 });
