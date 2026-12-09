@@ -12,6 +12,7 @@ const Logger = require('../utils/logger');
 const storage = require('../config/storage');
 const AuditService = require('./auditService');
 const IdempotencyService = require('./idempotencyService');
+const { invoiceReferencesAreAccessible } = require('../utils/invoiceSnapshot');
 const {
   calculateInvoice,
   toDecimal128,
@@ -247,11 +248,7 @@ class InvoiceService {
   static async getById(invoiceId, merchantId) {
     try {
       const invoice = await invoiceRepository.findDetailForMerchant(invoiceId, merchantId);
-      if (!invoice) return createErrorResponse('Invoice not found', 404, { code: 'INVOICE_NOT_FOUND' });
-      if (invoice.customer && String(invoice.customer.merchant) !== String(merchantId)) {
-        return createErrorResponse('Invoice not found', 404, { code: 'INVOICE_NOT_FOUND' });
-      }
-      if (invoice.items.some((line) => !line.item || String(line.item.merchant) !== String(merchantId))) {
+      if (!invoiceReferencesAreAccessible(invoice, merchantId)) {
         return createErrorResponse('Invoice not found', 404, { code: 'INVOICE_NOT_FOUND' });
       }
       return createSuccessResponse({ invoice: invoice.toJSON() }, 'Invoice retrieved successfully');
@@ -364,7 +361,7 @@ class InvoiceService {
       document.fontSize(10)
         .text(snapshot.customer.name)
         .text(snapshot.customer.company || '')
-        .text(snapshot.customer.email)
+        .text(snapshot.customer.email || '')
         .text((snapshot.customer.addresses || []).join(', '));
       document.moveDown();
       document.fontSize(10).text('Item', 48, document.y, { width: 175, continued: false });

@@ -7,6 +7,7 @@ const { Invoice } = require('../../models/invoice');
 const { InvoiceCounter } = require('../../models/invoiceCounter');
 const { InvoiceDelivery } = require('../../models/invoiceDelivery');
 const BaseRepository = require('./baseRepository');
+const { invoiceReferencesAreAccessible } = require('../utils/invoiceSnapshot');
 
 class InvoiceRepository extends BaseRepository {
   constructor() {
@@ -244,14 +245,7 @@ class InvoiceRepository extends BaseRepository {
       { path: 'items.item', model: 'Item' },
     ]);
 
-    if (!invoice || !invoice.customer || String(invoice.customer.merchant) !== String(merchantId)) {
-      return null;
-    }
-
-    const itemsAreOwned = invoice.items.every((line) => (
-      line.item && String(line.item.merchant) === String(merchantId)
-    ));
-    return itemsAreOwned ? invoice : null;
+    return invoiceReferencesAreAccessible(invoice, merchantId) ? invoice : null;
   }
 
   /**
