@@ -342,6 +342,80 @@ describe('InvoiceService create and update', () => {
     expect(invoiceRepository.updateForMerchant.mock.calls[0][2].snapshot.totals).toEqual(snapshot.totals);
   });
 
+  test('matches reordered duplicate items by line identity and preserves their saved amounts', async () => {
+    const secondLine = new mongoose.Types.ObjectId();
+    const snapshot = {
+      currency: 'USD', currencyPrecision: 2,
+      items: [
+        { itemId: String(itemId), name: 'First', description: 'First description', quantity: 2, unitPrice: '10.00', subtotal: '20.00', discount: '0.80', taxableAmount: '19.20', taxRateBps: 1000, taxAmount: '1.91', total: '21.11' },
+        { itemId: String(itemId), name: 'Second', description: 'Second description', quantity: 1, unitPrice: '5.00', subtotal: '5.00', discount: '0.20', taxableAmount: '4.80', taxRateBps: 500, taxAmount: '0.24', total: '5.04' },
+      ],
+      totals: { subtotal: '25.00', discount: '1.00', taxableSubtotal: '24.00', tax: '2.15', total: '26.15' },
+    };
+    invoiceRepository.findByIdAndMerchant.mockResolvedValue({
+      customer: customerId, status: 'draft', number: 'INV-00001', currency: 'USD', currencyPrecision: 2, snapshot,
+      items: [
+        { _id: lineId, item: itemId, clientLineKey: 'first-line', unitPrice: '10.00', taxRateBps: 1000 },
+        { _id: secondLine, item: itemId, clientLineKey: 'second-line', unitPrice: '5.00', taxRateBps: 500 },
+      ],
+    });
+    invoiceRepository.updateForMerchant.mockResolvedValue(savedInvoice());
+    const data = { ...invoiceData(), items: [
+      { item: String(itemId), clientLineKey: 'second-line', quantity: 1 },
+      { item: String(itemId), lineId: String(lineId), quantity: 2 },
+    ] };
+    expect((await InvoiceService.createOrUpdate(data, merchantId, String(invoiceId))).success).toBe(true);
+    let update = invoiceRepository.updateForMerchant.mock.calls[0][2];
+    expect(update.snapshot.items).toEqual([snapshot.items[1], snapshot.items[0]]);
+    expect(update.snapshot.totals).toEqual(snapshot.totals);
+    expect(update.items.map((line) => String(line._id))).toEqual([String(secondLine), String(lineId)]);
+
+    data.items[0].quantity = 3;
+    expect((await InvoiceService.createOrUpdate(data, merchantId, String(invoiceId))).success).toBe(true);
+    update = invoiceRepository.updateForMerchant.mock.calls[1][2];
+    expect(update.snapshot.totals).toEqual({ subtotal: '35.00', discount: '1.00', taxableSubtotal: '34.00', tax: '2.67', total: '36.67' });
+    expect(update.snapshot.items.map((line) => line.unitPrice)).toEqual(['5.00', '10.00']);
+
+    data.discount = '2.00';
+    expect((await InvoiceService.createOrUpdate(data, merchantId, String(invoiceId))).success).toBe(true);
+    update = invoiceRepository.updateForMerchant.mock.calls[2][2];
+    expect(update.snapshot.items).toMatchObject([
+      { description: 'Second description', unitPrice: '5.00', quantity: 3, discount: '0.86', taxAmount: '0.71' },
+      { description: 'First description', unitPrice: '10.00', quantity: 2, discount: '1.14', taxAmount: '1.89' },
+    ]);
+    expect(update.snapshot.totals).toEqual({ subtotal: '35.00', discount: '2.00', taxableSubtotal: '33.00', tax: '2.60', total: '35.60' });
+    expect(update.currency).toBe('USD');
+  });
+
+  test('rejects ambiguous legacy duplicate lines instead of assigning the wrong saved price', async () => {
+    invoiceRepository.findByIdAndMerchant.mockResolvedValue({
+      customer: customerId, status: 'draft', number: 'INV-00001', currency: 'USD', currencyPrecision: 2,
+      items: [
+        { _id: lineId, item: itemId, unitPrice: '10.00', taxRateBps: 0 },
+        { _id: new mongoose.Types.ObjectId(), item: itemId, unitPrice: '5.00', taxRateBps: 0 },
+      ],
+    });
+    const result = await InvoiceService.createOrUpdate({
+      ...invoiceData(), items: [{ item: String(itemId), quantity: 1 }, { item: String(itemId), quantity: 2 }],
+    }, merchantId, String(invoiceId));
+    expect(result.statusCode).toBe(409);
+    expect(result.message).toMatch(/line identif/i);
+    expect(invoiceRepository.updateForMerchant).not.toHaveBeenCalled();
+
+    invoiceRepository.findByIdAndMerchant.mockResolvedValue({
+      customer: customerId, status: 'draft', number: 'INV-00001', currency: 'USD', currencyPrecision: 2,
+      items: [{ _id: lineId, item: itemId, unitPrice: '10.00', taxRateBps: 0 }],
+    });
+    const mixed = await InvoiceService.createOrUpdate({
+      ...invoiceData(), items: [
+        { item: String(itemId), quantity: 1 },
+        { item: String(itemId), lineId: String(lineId), quantity: 2 },
+      ],
+    }, merchantId, String(invoiceId));
+    expect(mixed.statusCode).toBe(409);
+    expect(invoiceRepository.updateForMerchant).not.toHaveBeenCalled();
+  });
+
   test('recovered create line keys retain prices and forged line IDs are rejected', async () => {
     const snapshot = { items: [{ itemId: String(itemId), name: 'Saved', unitPrice: '10.00', taxRateBps: 0 }] };
     invoiceRepository.findByIdAndMerchant.mockResolvedValue({

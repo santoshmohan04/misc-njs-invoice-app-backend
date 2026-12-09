@@ -240,7 +240,7 @@ const components = {
       properties: {
         item: { type: 'string', example: '64a1b2c3d4e5f6a7b8c9d0e3' },
         quantity: { type: 'integer', minimum: 1, example: 2 },
-        lineId: { type: 'string', description: 'Existing invoice line subdocument ID; use on draft updates.' },
+        lineId: { type: 'string', description: 'Existing invoice line subdocument ID; required on draft updates when duplicate items cannot be matched unambiguously, unless clientLineKey identifies the line.' },
         clientLineKey: { type: 'string', minLength: 8, maxLength: 128, description: 'Stable per-line key for create recovery and new draft lines.' },
         subtotal: { type: 'number', minimum: 0, deprecated: true, description: 'Ignored; retained only for legacy clients.' },
       },

@@ -69,6 +69,14 @@ class InvoiceService {
 
       const savedLines = existingInvoice?.items || [];
       const savedSnapshot = existingInvoice?.snapshot;
+      if (existingInvoice && invoiceData.items.some((line) => {
+        if (line.lineId || line.clientLineKey) return false;
+        const savedCount = savedLines.filter((saved) => String(saved.item) === String(line.item)).length;
+        const requestedCount = invoiceData.items.filter((requested) => String(requested.item) === String(line.item)).length;
+        return savedCount > 1 || (savedCount > 0 && requestedCount > 1);
+      })) {
+        return createErrorResponse('Duplicate invoice items require line identifiers; reload the invoice and retry', 409, { code: 'AMBIGUOUS_INVOICE_LINES' });
+      }
       const usedLines = new Set();
       const usedKeys = new Set();
       const requestedLines = invoiceData.items.map((line) => {
@@ -144,12 +152,12 @@ class InvoiceService {
       if (savedSnapshot && savedSnapshot.currency === currency
         && savedSnapshot.currencyPrecision === accounting.currencyPrecision
         && Array.isArray(savedSnapshot.items) && savedSnapshot.items.length === requestedLines.length
-        && requestedLines.every((line, index) => line.savedIndex === index
-          && line.quantity === savedSnapshot.items[index]?.quantity
-          && amounts.every((field) => typeof savedSnapshot.items[index][field] === 'string'))
+        && requestedLines.every((line) => line.savedIndex >= 0
+          && line.quantity === savedSnapshot.items[line.savedIndex]?.quantity
+          && amounts.every((field) => typeof savedSnapshot.items[line.savedIndex][field] === 'string'))
         && savedSnapshot.totals && totals.every((field) => typeof savedSnapshot.totals[field] === 'string')
         && toMinorUnits(savedSnapshot.totals.discount, accounting.currencyPrecision) === accounting.discountMinor) {
-        accounting.lines = savedSnapshot.items;
+        accounting.lines = requestedLines.map((line) => savedSnapshot.items[line.savedIndex]);
         accounting.totals = savedSnapshot.totals;
       }
       const snapshot = {
