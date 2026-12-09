@@ -135,10 +135,10 @@ class InvoiceRepository extends BaseRepository {
     return this.model.create(invoiceData);
   }
 
-  async updateForMerchant(invoiceId, merchantId, invoiceData) {
+  async updateForMerchant(invoiceId, merchantId, invoiceData, expectedSnapshot) {
     const { number, merchant, payment, ...editableData } = invoiceData;
     return this.model.findOneAndUpdate(
-      { _id: invoiceId, merchant: merchantId, status: { $in: ['draft', null] }, issuedSnapshot: { $exists: false } },
+      { _id: invoiceId, merchant: merchantId, status: { $in: ['draft', null] }, issuedSnapshot: { $exists: false }, snapshot: expectedSnapshot ?? null },
       { $set: editableData },
       { new: true, runValidators: true }
     );

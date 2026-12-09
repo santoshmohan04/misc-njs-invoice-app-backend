@@ -141,11 +141,41 @@ describe('mobile invoice and customer API contracts', () => {
       .expect(200);
 
     expect(InvoiceService.createOrUpdate).toHaveBeenCalledWith(
-      { ...normalizedInvoice, discount: 1.25 },
+      { ...normalizedInvoice, discount: '1.25' },
       '64a1b2c3d4e5f6a7b8c9d001',
       invoiceId,
     );
     expect(IdempotencyService.execute).not.toHaveBeenCalled();
+  });
+
+  test('passes saved and new line identities and exact discount strings through draft updates', async () => {
+    InvoiceService.createOrUpdate.mockResolvedValue({
+      success: true, statusCode: 200, data: { invoice: { _id: invoiceId } },
+    });
+    const items = [
+      { item: itemId, lineId: '64a1b2c3d4e5f6a7b8c9d040', quantity: 2 },
+      { item: itemId, clientLineKey: 'new-line-123', quantity: 1 },
+    ];
+    await request(app).put(`/invoice/${invoiceId}`).send({
+      ...baseInvoice, items, discount: '1000000000000.0001',
+    }).expect(200);
+    expect(InvoiceService.createOrUpdate).toHaveBeenCalledWith(
+      { ...normalizedInvoice, items, discount: '1000000000000.0001' },
+      '64a1b2c3d4e5f6a7b8c9d001', invoiceId,
+    );
+  });
+
+  test('accepts stable line keys on idempotent creates', async () => {
+    InvoiceService.createOrUpdate.mockResolvedValue({
+      success: true, statusCode: 201, data: { invoice: { _id: invoiceId } },
+    });
+    const items = [{ item: itemId, quantity: 2, clientLineKey: 'draft-line-123' }];
+    await request(app).post('/invoice/create').set('Idempotency-Key', 'invoice-create-keyed')
+      .send({ ...baseInvoice, items }).expect(201);
+    expect(InvoiceService.createOrUpdate).toHaveBeenCalledWith(
+      { ...normalizedInvoice, items, discount: '0' },
+      '64a1b2c3d4e5f6a7b8c9d001', null, 'invoice-create-keyed',
+    );
   });
 
   test('keeps the legacy invoice edit update route compatible', async () => {

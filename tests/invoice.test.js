@@ -36,6 +36,7 @@ const merchantId = new mongoose.Types.ObjectId();
 const customerId = new mongoose.Types.ObjectId();
 const itemId = new mongoose.Types.ObjectId();
 const invoiceId = new mongoose.Types.ObjectId();
+const lineId = new mongoose.Types.ObjectId();
 
 const invoiceData = () => ({
   customer: customerId.toString(),
@@ -66,15 +67,15 @@ describe('InvoiceService create and update', () => {
         email: 'old@example.test', phone: '123', address: 'Original address',
       }),
     });
-    Item.find.mockReturnValue({
-      select: jest.fn().mockResolvedValue([{
+    Item.find.mockImplementation((query) => ({
+      select: jest.fn().mockResolvedValue(query.merchant ? [{
         _id: itemId,
         name: 'Consulting',
         description: 'Hourly service',
         price: '10.00',
         taxRateBps: 0,
-      }]),
-    });
+      }] : query._id.$in.map((id) => ({ _id: id, merchant: merchantId }))),
+    }));
     invoiceRepository.findByCreateIdempotencyKey.mockResolvedValue(null);
     invoiceRepository.allocateNextNumber.mockResolvedValue('INV-00001');
     invoiceRepository.createForMerchant.mockResolvedValue(savedInvoice());
@@ -102,12 +103,19 @@ describe('InvoiceService create and update', () => {
 
   test('updates an existing draft invoice without allocating a new number', async () => {
     const data = invoiceData();
+    const snapshot = {
+      items: [{ itemId: String(itemId), name: 'Consulting', description: 'Hourly service', unitPrice: '10.00', taxRateBps: 0 }],
+    };
     invoiceRepository.findByIdAndMerchant.mockResolvedValue({
       _id: invoiceId,
       number: 'INV-00001',
       customer: customerId,
       status: 'draft',
       issuedSnapshot: null,
+      currency: 'USD',
+      currencyPrecision: 2,
+      snapshot,
+      items: [{ _id: lineId, item: itemId, unitPrice: '10.00', taxRateBps: 0 }],
     });
     invoiceRepository.updateForMerchant.mockResolvedValue(savedInvoice());
 
@@ -124,6 +132,7 @@ describe('InvoiceService create and update', () => {
         due: data.due,
         items: expect.any(Array),
       }),
+      snapshot,
     );
     expect(invoiceRepository.createForMerchant).not.toHaveBeenCalled();
     expect(invoiceRepository.allocateNextNumber).not.toHaveBeenCalled();
@@ -241,9 +250,128 @@ describe('InvoiceService create and update', () => {
 
     invoiceRepository.findByIdAndMerchant.mockResolvedValue({
       _id: invoiceId, number: 'INV-00001', customer: customerId, status: 'draft',
+      currency: 'USD', currencyPrecision: 2, items: [],
     });
     invoiceRepository.updateForMerchant.mockResolvedValue(null);
     expect((await InvoiceService.createOrUpdate(invoiceData(), merchantId, invoiceId)).statusCode).toBe(409);
+  });
+
+  test('preserves multiple saved lines and currency despite catalogue and profile changes', async () => {
+    const secondItem = new mongoose.Types.ObjectId();
+    const secondLine = new mongoose.Types.ObjectId();
+    const snapshot = { items: [
+      { itemId: String(itemId), name: 'Original A', description: 'First', unitPrice: '10.00', taxRateBps: 1000 },
+      { itemId: String(secondItem), name: 'Original B', description: 'Second', unitPrice: '5.00', taxRateBps: 0 },
+    ] };
+    invoiceRepository.findByIdAndMerchant.mockResolvedValue({
+      _id: invoiceId, number: 'INV-00001', customer: customerId, status: 'draft',
+      currency: 'USD', currencyPrecision: 2, snapshot,
+      items: [
+        { _id: lineId, item: itemId, clientLineKey: 'line-original-a', unitPrice: '10.00', taxRateBps: 1000 },
+        { _id: secondLine, item: secondItem, unitPrice: '5.00', taxRateBps: 0 },
+      ],
+    });
+    User.findById.mockReturnValue({ select: jest.fn().mockResolvedValue({ base_currency: 'EUR' }) });
+    invoiceRepository.updateForMerchant.mockResolvedValue(savedInvoice());
+    const result = await InvoiceService.createOrUpdate({
+      ...invoiceData(), discount: '1.00',
+      items: [
+        { item: String(itemId), lineId: String(lineId), quantity: 2 },
+        { item: String(secondItem), lineId: String(secondLine), quantity: 1 },
+      ],
+    }, merchantId, String(invoiceId));
+    expect(result.success).toBe(true);
+    expect(Item.find).toHaveBeenCalledTimes(1);
+    expect(Item.find.mock.results[0].value.select).toHaveBeenCalledWith('_id merchant');
+    const update = invoiceRepository.updateForMerchant.mock.calls[0][2];
+    expect(update.currency).toBe('USD');
+    expect(update.snapshot.items).toMatchObject([
+      { name: 'Original A', description: 'First', unitPrice: '10.00', quantity: 2, discount: '0.80', taxAmount: '1.92' },
+      { name: 'Original B', description: 'Second', unitPrice: '5.00', quantity: 1, discount: '0.20', taxAmount: '0.00' },
+    ]);
+    expect(update.snapshot.totals.total).toBe('25.92');
+  });
+
+  test('new lines use owned catalogue values only when business and draft currencies match', async () => {
+    const newItem = new mongoose.Types.ObjectId();
+    const snapshot = { items: [{ itemId: String(itemId), name: 'Original', description: 'Saved', unitPrice: '10.00', taxRateBps: 0 }] };
+    invoiceRepository.findByIdAndMerchant.mockResolvedValue({
+      _id: invoiceId, number: 'INV-00001', customer: customerId, status: 'draft',
+      currency: 'USD', currencyPrecision: 2, snapshot,
+      items: [{ _id: lineId, item: itemId, unitPrice: '10.00', taxRateBps: 0 }],
+    });
+    Item.find.mockImplementation((query) => ({
+      select: jest.fn().mockResolvedValue(query.merchant ? [{
+        _id: newItem, name: 'New item', description: 'New description', price: '7.00', taxRateBps: 500,
+      }] : [{ _id: itemId, merchant: merchantId }]),
+    }));
+    invoiceRepository.updateForMerchant.mockResolvedValue(savedInvoice());
+    const data = { ...invoiceData(), items: [
+      { item: String(itemId), lineId: String(lineId), quantity: 2 },
+      { item: String(newItem), clientLineKey: 'new-line-123', quantity: 1 },
+    ] };
+    expect((await InvoiceService.createOrUpdate(data, merchantId, String(invoiceId))).success).toBe(true);
+    const update = invoiceRepository.updateForMerchant.mock.calls[0][2];
+    expect(update.snapshot.items[0].unitPrice).toBe('10.00');
+    expect(update.snapshot.items[1]).toMatchObject({ name: 'New item', unitPrice: '7.00', taxRateBps: 500 });
+    expect(update.items[1].clientLineKey).toBe('new-line-123');
+    User.findById.mockReturnValue({ select: jest.fn().mockResolvedValue({ base_currency: 'EUR' }) });
+    const mismatch = await InvoiceService.createOrUpdate(data, merchantId, String(invoiceId));
+    expect(mismatch.statusCode).toBe(409);
+    expect(invoiceRepository.updateForMerchant).toHaveBeenCalledTimes(1);
+  });
+
+  test('preserves stored discounts and taxes when accounting inputs have not changed', async () => {
+    const historicalLine = {
+      itemId: String(itemId), name: 'Saved', description: 'Original', quantity: 2,
+      unitPrice: '10.00', subtotal: '20.00', discount: '1.00',
+      taxableAmount: '19.00', taxRateBps: 1000, taxAmount: '1.89', total: '20.89',
+    };
+    const snapshot = {
+      currency: 'USD', currencyPrecision: 2, items: [historicalLine],
+      totals: { subtotal: '20.00', discount: '1.00', taxableSubtotal: '19.00', tax: '1.89', total: '20.89' },
+    };
+    invoiceRepository.findByIdAndMerchant.mockResolvedValue({
+      customer: customerId, status: 'draft', number: 'INV-00001', currency: 'USD', currencyPrecision: 2, snapshot,
+      items: [{ _id: lineId, item: itemId, unitPrice: '10.00', taxRateBps: 1000 }],
+    });
+    invoiceRepository.updateForMerchant.mockResolvedValue(savedInvoice());
+    const data = { ...invoiceData(), items: [{ item: String(itemId), lineId: String(lineId), quantity: 2 }] };
+    expect((await InvoiceService.createOrUpdate(data, merchantId, String(invoiceId))).success).toBe(true);
+    expect(invoiceRepository.updateForMerchant.mock.calls[0][2].snapshot.items).toEqual([historicalLine]);
+    expect(invoiceRepository.updateForMerchant.mock.calls[0][2].snapshot.totals).toEqual(snapshot.totals);
+  });
+
+  test('recovered create line keys retain prices and forged line IDs are rejected', async () => {
+    const snapshot = { items: [{ itemId: String(itemId), name: 'Saved', unitPrice: '10.00', taxRateBps: 0 }] };
+    invoiceRepository.findByIdAndMerchant.mockResolvedValue({
+      _id: invoiceId, number: 'INV-00001', customer: customerId, status: 'draft', currency: 'USD',
+      currencyPrecision: 2, snapshot,
+      items: [{ _id: lineId, item: itemId, clientLineKey: 'recovery-line', unitPrice: '10.00', taxRateBps: 0 }],
+    });
+    invoiceRepository.updateForMerchant.mockResolvedValue(savedInvoice());
+    const data = { ...invoiceData(), items: [{ item: String(itemId), clientLineKey: 'recovery-line', quantity: 3 }] };
+    expect((await InvoiceService.createOrUpdate(data, merchantId, String(invoiceId))).success).toBe(true);
+    expect(Item.find).toHaveBeenCalledTimes(1);
+    expect(Item.find.mock.results[0].value.select).toHaveBeenCalledWith('_id merchant');
+    expect(invoiceRepository.updateForMerchant.mock.calls[0][2].snapshot.items[0].unitPrice).toBe('10.00');
+    data.items[0].lineId = String(new mongoose.Types.ObjectId());
+    expect((await InvoiceService.createOrUpdate(data, merchantId, String(invoiceId))).success).toBe(false);
+    expect(invoiceRepository.updateForMerchant).toHaveBeenCalledTimes(1);
+  });
+
+  test('refuses updates for another merchant or cross-merchant item references', async () => {
+    invoiceRepository.findByIdAndMerchant.mockResolvedValueOnce(null);
+    expect((await InvoiceService.createOrUpdate(invoiceData(), merchantId, String(invoiceId))).statusCode).toBe(404);
+    expect(invoiceRepository.findByIdAndMerchant).toHaveBeenCalledWith(String(invoiceId), merchantId);
+    invoiceRepository.findByIdAndMerchant.mockResolvedValue({
+      customer: customerId, status: 'draft', currency: 'USD', currencyPrecision: 2,
+      snapshot: { items: [{ itemId: String(itemId), name: 'Saved', unitPrice: '10.00', taxRateBps: 0 }] },
+      items: [{ _id: lineId, item: itemId }],
+    });
+    Item.find.mockReturnValue({ select: jest.fn().mockResolvedValue([{ _id: itemId, merchant: new mongoose.Types.ObjectId() }]) });
+    expect((await InvoiceService.createOrUpdate(invoiceData(), merchantId, String(invoiceId))).statusCode).toBe(404);
+    expect(invoiceRepository.updateForMerchant).not.toHaveBeenCalled();
   });
 });
 

@@ -47,6 +47,17 @@ class InvoiceService {
         }
       }
 
+      const existingInvoice = invoiceId
+        ? await invoiceRepository.findByIdAndMerchant(invoiceId, merchantId)
+        : null;
+      if (invoiceId && !existingInvoice) return createErrorResponse('Invoice not found', 404);
+      if (existingInvoice && (existingInvoice.status !== 'draft' || existingInvoice.issuedSnapshot)) {
+        return createErrorResponse('Issued invoices cannot be edited', 409);
+      }
+      if (existingInvoice && String(existingInvoice.customer) !== String(invoiceData.customer)) {
+        return createErrorResponse('Customer cannot be changed on an existing invoice', 400);
+      }
+
       const [customer, merchant] = await Promise.all([
         customerRepository.findOne({ _id: invoiceData.customer, merchant: merchantId }),
         User.findById(merchantId).select('base_currency name company email phone address'),
@@ -56,22 +67,91 @@ class InvoiceService {
       }
       if (!merchant) return createErrorResponse('Merchant not found', 404);
 
-      const itemIds = [...new Set((invoiceData.items || []).map((line) => String(line.item)))];
-      const ownedItems = await Item.find({
+      const savedLines = existingInvoice?.items || [];
+      const savedSnapshot = existingInvoice?.snapshot;
+      const usedLines = new Set();
+      const usedKeys = new Set();
+      const requestedLines = invoiceData.items.map((line) => {
+        if (line.clientLineKey && usedKeys.has(line.clientLineKey)) throw new Error('Duplicate invoice line key');
+        if (line.clientLineKey) usedKeys.add(line.clientLineKey);
+        let index = -1;
+        if (line.lineId) {
+          index = savedLines.findIndex((saved) => String(saved._id) === line.lineId);
+          if (index < 0) throw new Error('Invoice line was not found');
+        } else if (line.clientLineKey) {
+          index = savedLines.findIndex((saved) => saved.clientLineKey === line.clientLineKey);
+        } else if (existingInvoice) {
+          index = savedLines.findIndex((saved, i) => !usedLines.has(i) && String(saved.item) === String(line.item));
+        }
+        if (index >= 0) {
+          if (usedLines.has(index) || String(savedLines[index].item) !== String(line.item)) {
+            throw new Error('Invoice line does not match the saved item');
+          }
+          if (line.lineId && line.clientLineKey && savedLines[index].clientLineKey !== line.clientLineKey) {
+            throw new Error('Invoice line key does not match the saved line');
+          }
+          usedLines.add(index);
+        }
+        return { ...line, savedIndex: index };
+      });
+      if (!existingInvoice && requestedLines.some((line) => line.lineId)) {
+        return createErrorResponse('Saved line IDs cannot be used when creating an invoice', 400);
+      }
+      const savedItemIds = [...new Set(requestedLines
+        .filter((line) => line.savedIndex >= 0)
+        .map((line) => String(line.item)))];
+      const referencedItems = savedItemIds.length
+        ? await Item.find({ _id: { $in: savedItemIds } }).select('_id merchant')
+        : [];
+      if (referencedItems.some((item) => String(item.merchant) !== String(merchantId))) {
+        return createErrorResponse('One or more items were not found', 404);
+      }
+      const itemIds = [...new Set(requestedLines.filter((line) => line.savedIndex < 0).map((line) => String(line.item)))];
+      const ownedItems = itemIds.length ? await Item.find({
         _id: { $in: itemIds },
         merchant: merchantId,
-      }).select('_id name description price taxRateBps');
+      }).select('_id name description price taxRateBps') : [];
       if (ownedItems.length !== itemIds.length) {
         return createErrorResponse('One or more items were not found', 404);
       }
 
       const itemsById = new Map(ownedItems.map((item) => [String(item._id), item]));
-      const lines = invoiceData.items.map((line) => ({
-        item: itemsById.get(String(line.item)),
-        quantity: line.quantity,
-      }));
-      const currency = String(merchant.base_currency || '').trim().toUpperCase();
+      const currency = existingInvoice ? existingInvoice.currency : String(merchant.base_currency || '').trim().toUpperCase();
+      if (existingInvoice && itemIds.length && currency !== String(merchant.base_currency || '').trim().toUpperCase()) {
+        return createErrorResponse('New items cannot be added when the business currency differs from the draft currency', 409, { code: 'DRAFT_CURRENCY_MISMATCH' });
+      }
+      if (existingInvoice && existingInvoice.currencyPrecision !== getCurrencyPrecision(currency)) {
+        return createErrorResponse('Draft currency precision is no longer supported', 409, { code: 'DRAFT_PRECISION_MISMATCH' });
+      }
+      const lines = requestedLines.map((line) => {
+        if (line.savedIndex < 0) return { item: itemsById.get(String(line.item)), quantity: line.quantity };
+        const saved = savedLines[line.savedIndex];
+        const historical = savedSnapshot?.items?.[line.savedIndex];
+        if (historical && String(historical.itemId) !== String(saved.item)) {
+          throw new Error('Saved invoice line snapshot does not match the item');
+        }
+        const price = historical?.unitPrice ?? saved.unitPrice;
+        const taxRateBps = historical?.taxRateBps ?? saved.taxRateBps;
+        if (price == null || taxRateBps == null) throw new Error('Saved invoice line amounts are incomplete');
+        return {
+          item: { _id: saved.item, name: historical?.name || 'Item', description: historical?.description ?? saved.descriptionSnapshot ?? '', price, taxRateBps },
+          quantity: line.quantity,
+        };
+      });
       const accounting = calculateInvoice({ lines, discount: invoiceData.discount || '0', currency });
+      const amounts = ['subtotal', 'discount', 'taxableAmount', 'taxAmount', 'total'];
+      const totals = ['subtotal', 'discount', 'taxableSubtotal', 'tax', 'total'];
+      if (savedSnapshot && savedSnapshot.currency === currency
+        && savedSnapshot.currencyPrecision === accounting.currencyPrecision
+        && Array.isArray(savedSnapshot.items) && savedSnapshot.items.length === requestedLines.length
+        && requestedLines.every((line, index) => line.savedIndex === index
+          && line.quantity === savedSnapshot.items[index]?.quantity
+          && amounts.every((field) => typeof savedSnapshot.items[index][field] === 'string'))
+        && savedSnapshot.totals && totals.every((field) => typeof savedSnapshot.totals[field] === 'string')
+        && toMinorUnits(savedSnapshot.totals.discount, accounting.currencyPrecision) === accounting.discountMinor) {
+        accounting.lines = savedSnapshot.items;
+        accounting.totals = savedSnapshot.totals;
+      }
       const snapshot = {
         version: 1,
         invoiceNumber: null,
@@ -95,8 +175,10 @@ class InvoiceService {
         items: accounting.lines,
         totals: accounting.totals,
       };
-      const persistedItems = accounting.lines.map((line) => ({
-        item: itemsById.get(line.itemId)._id,
+      const persistedItems = accounting.lines.map((line, index) => ({
+        ...(requestedLines[index].savedIndex >= 0 ? { _id: savedLines[requestedLines[index].savedIndex]._id } : {}),
+        clientLineKey: requestedLines[index].clientLineKey || (requestedLines[index].savedIndex >= 0 ? savedLines[requestedLines[index].savedIndex].clientLineKey : undefined),
+        item: line.itemId,
         quantity: line.quantity,
         unitPrice: toDecimal128(line.unitPrice),
         subtotal: toDecimal128(line.subtotal),
@@ -123,22 +205,11 @@ class InvoiceService {
       let invoice;
       let action;
       if (invoiceId) {
-        const existingInvoice = await invoiceRepository.findByIdAndMerchant(invoiceId, merchantId);
-        if (!existingInvoice) {
-          return createErrorResponse('Invoice not found', 404);
-        }
-        if (existingInvoice.status !== 'draft' || existingInvoice.issuedSnapshot) {
-          return createErrorResponse('Issued invoices cannot be edited', 409);
-        }
-        if (String(existingInvoice.customer) !== String(invoiceData.customer)) {
-          return createErrorResponse('Customer cannot be changed on an existing invoice', 400);
-        }
-
         snapshot.invoiceNumber = existingInvoice.number;
         invoice = await invoiceRepository.updateForMerchant(invoiceId, merchantId, {
           ...calculatedFields,
           snapshot: { ...snapshot },
-        });
+        }, existingInvoice.snapshot);
         if (!invoice) {
           return createErrorResponse('Invoice changed; reload and retry', 409, { code: 'INVOICE_UPDATE_CONFLICT' });
         }

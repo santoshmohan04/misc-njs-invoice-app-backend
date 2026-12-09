@@ -31,6 +31,7 @@ const InvoiceSchema = new Schema({
         default: Date.now
     },
     items: [{
+        clientLineKey: { type: String, maxlength: 128 },
         item: {
             type: Schema.ObjectId,
             required: true,

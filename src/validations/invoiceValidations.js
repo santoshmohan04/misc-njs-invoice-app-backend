@@ -10,6 +10,8 @@ const invoiceFields = {
     Joi.object({
       item: Joi.string().pattern(objectIdPattern).message('Invalid ObjectId for item').required(),
       quantity: Joi.number().integer().min(1).max(1000000).required(),
+      lineId: Joi.string().pattern(objectIdPattern).optional(),
+      clientLineKey: Joi.string().min(8).max(128).pattern(/^[A-Za-z0-9._:-]+$/).optional(),
       subtotal: Joi.alternatives().try(
         Joi.number().min(0).max(1000000000000),
         Joi.string().max(32).pattern(/^\d+(\.\d+)?$/)
@@ -30,11 +32,20 @@ const legacyFields = {
 };
 
 const createSchema = Joi.object({ ...invoiceFields, ...legacyFields }).unknown(false);
-const updateSchema = Joi.object({ ...invoiceFields, ...legacyFields }).unknown(false);
+const exactDiscount = Joi.alternatives().try(
+  Joi.string().max(32).pattern(/^\d+(\.\d+)?$/),
+  Joi.number().min(0).max(1000000000000)
+).default('0');
+const updateSchema = Joi.object({
+  ...invoiceFields,
+  discount: exactDiscount,
+  ...legacyFields,
+}).unknown(false);
 const editSchema = Joi.object({
   ...invoiceFields,
   ...legacyFields,
   invoiceId: Joi.string().pattern(objectIdPattern).message('Invalid ObjectId for invoice').optional(),
+  discount: Joi.when('invoiceId', { is: Joi.exist(), then: exactDiscount, otherwise: invoiceFields.discount }),
 }).unknown(false);
 
 const invoiceIdSchema = Joi.object({
