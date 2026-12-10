@@ -15,6 +15,7 @@ These items are recorded from the client implementation summary supplied by the 
 - Logout sends the refresh token and clears local credentials even if the logout request fails.
 - API response parsing supports both `data` and `responseBody` envelopes.
 - Invoice creation uses `POST /invoice/create`; edits use `PUT /invoice/:invoiceId`. Requests contain customer, dates, item IDs, quantities, and discount; prices and totals are left to the server.
+- Line descriptions are read-only catalogue snapshots; create/update requests do not accept per-line descriptions. New lines capture the current item description, saved draft lines retain their captured description, and issued snapshots remain frozen.
 - Create requests persist an idempotency key and reuse it when retrying an identical payload. The form displays the server-assigned invoice number after saving.
 - Invoice lists request bounded pagination. The client also reports API support for invoice detail, delivery history, and void/archive status actions.
 - Invoice types use decimal-string amounts and the backend lifecycle statuses. The form prevents editing issued invoices.
