@@ -9,6 +9,7 @@ const { Item } = require('../../models/item');
 const { User } = require('../../models/user');
 const { createSuccessResponse, createErrorResponse } = require('../helpers/responseHelper');
 const Logger = require('../utils/logger');
+const { createPaginationMetadata } = require('../validations/listValidations');
 const storage = require('../config/storage');
 const AuditService = require('./auditService');
 const IdempotencyService = require('./idempotencyService');
@@ -315,7 +316,7 @@ class InvoiceService {
       }));
       return createSuccessResponse({
         invoices,
-        pagination: { limit: filters.limit, skip: filters.skip, total: result.total, hasMore: result.hasMore },
+        pagination: createPaginationMetadata({ ...filters, total: result.total }),
       }, 'Invoices retrieved successfully');
 
     } catch (error) {

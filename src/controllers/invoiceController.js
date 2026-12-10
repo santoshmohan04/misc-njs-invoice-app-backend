@@ -237,6 +237,9 @@ router.post('/edit', authenticate, validate(editSchema), asyncHandler(async (req
  *       - bearerAuth: []
  *     parameters:
  *       - in: query
+ *         name: page
+ *         schema: { type: integer, minimum: 1 }
+ *       - in: query
  *         name: limit
  *         schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
  *       - in: query

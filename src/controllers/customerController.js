@@ -16,6 +16,10 @@ const asyncHandler = require('../helpers/asyncHandler');
 
 // Validation schemas
 const { createSchema, updateSchema } = require('../validations/customerValidations');
+const {
+  customerListQuerySchema,
+  resolveListOptions,
+} = require('../validations/listValidations');
 
 // Response helpers
 const { sendSuccess, sendError } = require('../helpers/responseHelper');
@@ -89,9 +93,20 @@ router.post('/create', authenticate, validate(createSchema), asyncHandler(async 
  *     security:
  *       - bearerAuth: []
  *     parameters:
+ *       - in: query
+ *         name: page
+ *         schema: { type: integer, minimum: 1 }
  *       - $ref: '#/components/parameters/limitParam'
  *       - $ref: '#/components/parameters/skipParam'
- *       - $ref: '#/components/parameters/sortParam'
+ *       - in: query
+ *         name: search
+ *         schema: { type: string, maxLength: 100 }
+ *       - in: query
+ *         name: sortBy
+ *         schema: { type: string, enum: [name, email, phone, number_invoices, total, createdAt] }
+ *       - in: query
+ *         name: sortOrder
+ *         schema: { type: string, enum: [asc, desc] }
  *     responses:
  *       200:
  *         description: Customers retrieved successfully
@@ -103,21 +118,20 @@ router.post('/create', authenticate, validate(createSchema), asyncHandler(async 
  *                 - type: object
  *                   properties:
  *                     data:
- *                       type: array
- *                       items:
- *                         $ref: '#/components/schemas/Customer'
+ *                       type: object
+ *                       properties:
+ *                         customers:
+ *                           type: array
+ *                           items: { $ref: '#/components/schemas/Customer' }
+ *                         pagination:
+ *                           type: object
  *       401:
  *         $ref: '#/components/responses/UnauthorizedError'
  *       500:
  *         $ref: '#/components/responses/ServerError'
  */
-router.get('/all', authenticate, asyncHandler(async (req, res) => {
-  const options = {
-    limit: parseInt(req.query.limit) || 50,
-    skip: parseInt(req.query.skip) || 0,
-    sort: req.query.sort || '-createdAt'
-  };
-
+router.get('/all', authenticate, validate(customerListQuerySchema, 'query'), asyncHandler(async (req, res) => {
+  const options = resolveListOptions(req.query, 'name');
   const result = await CustomerService.getAll(req.user._id, options);
 
   if (!result.success) {

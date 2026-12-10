@@ -22,6 +22,30 @@ class ItemRepository extends BaseRepository {
     return await this.find(query, options);
   }
 
+  async listForMerchant(merchantId, filters) {
+    const { limit, skip, search, sortBy, sortOrder } = filters;
+    const query = { merchant: merchantId };
+    if (search) {
+      const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      query.$or = [
+        { name: { $regex: escaped, $options: 'i' } },
+        { description: { $regex: escaped, $options: 'i' } },
+      ];
+    }
+
+    const sortField = sortBy === 'createdAt' ? '_id' : sortBy;
+    const direction = sortOrder === 'desc' ? -1 : 1;
+    const sort = { [sortField]: direction, _id: direction };
+    const [documents, total] = await Promise.all([
+      this.model.find(query)
+        .select('_id name price taxRateBps description')
+        .sort(sort).skip(skip).limit(limit),
+      this.model.countDocuments(query),
+    ]);
+
+    return { documents, total };
+  }
+
   /**
    * Find item by name and merchant
    * @param {string} name - Item name
@@ -33,25 +57,6 @@ class ItemRepository extends BaseRepository {
       name,
       merchant: merchantId
     });
-  }
-
-  /**
-   * Search items by name or description
-   * @param {string} searchTerm - Search term
-   * @param {string} merchantId - Merchant ID
-   * @param {Object} options - Query options
-   * @returns {Promise<Array>} Array of matching items
-   */
-  async search(searchTerm, merchantId, options = {}) {
-    const query = {
-      merchant: merchantId,
-      $or: [
-        { name: { $regex: searchTerm, $options: 'i' } },
-        { description: { $regex: searchTerm, $options: 'i' } }
-      ]
-    };
-
-    return await this.find(query, options);
   }
 
   /**

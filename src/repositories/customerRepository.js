@@ -22,6 +22,33 @@ class CustomerRepository extends BaseRepository {
     return await this.find(query, options);
   }
 
+  async listForMerchant(merchantId, filters) {
+    const { limit, skip, search, sortBy, sortOrder } = filters;
+    const query = { merchant: merchantId };
+    if (search) {
+      const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      query.$or = [
+        { name: { $regex: escaped, $options: 'i' } },
+        { email: { $regex: escaped, $options: 'i' } },
+        { phone: { $regex: escaped, $options: 'i' } },
+        { mobile: { $regex: escaped, $options: 'i' } },
+        { company: { $regex: escaped, $options: 'i' } },
+      ];
+    }
+
+    const sortField = sortBy === 'createdAt' ? '_id' : sortBy;
+    const direction = sortOrder === 'desc' ? -1 : 1;
+    const sort = { [sortField]: direction, _id: direction };
+    const [documents, total] = await Promise.all([
+      this.model.find(query)
+        .select('_id name email phone mobile company number_invoices total')
+        .sort(sort).skip(skip).limit(limit),
+      this.model.countDocuments(query),
+    ]);
+
+    return { documents, total };
+  }
+
   /**
    * Find customer by email and merchant
    * @param {string} email - Customer email

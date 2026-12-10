@@ -16,6 +16,11 @@ const asyncHandler = require('../helpers/asyncHandler');
 
 // Validation schemas
 const { createSchema, updateSchema } = require('../validations/itemValidations');
+const {
+  itemListQuerySchema,
+  itemSearchQuerySchema,
+  resolveListOptions,
+} = require('../validations/listValidations');
 
 // Response helpers
 const { sendSuccess, sendError } = require('../helpers/responseHelper');
@@ -91,9 +96,20 @@ router.post('/create', authenticate, validate(createSchema), asyncHandler(async 
  *     security:
  *       - bearerAuth: []
  *     parameters:
+ *       - in: query
+ *         name: page
+ *         schema: { type: integer, minimum: 1 }
  *       - $ref: '#/components/parameters/limitParam'
  *       - $ref: '#/components/parameters/skipParam'
- *       - $ref: '#/components/parameters/sortParam'
+ *       - in: query
+ *         name: search
+ *         schema: { type: string, maxLength: 100 }
+ *       - in: query
+ *         name: sortBy
+ *         schema: { type: string, enum: [name, price] }
+ *       - in: query
+ *         name: sortOrder
+ *         schema: { type: string, enum: [asc, desc] }
  *     responses:
  *       200:
  *         description: Items retrieved successfully
@@ -105,22 +121,34 @@ router.post('/create', authenticate, validate(createSchema), asyncHandler(async 
  *                 - type: object
  *                   properties:
  *                     data:
- *                       type: array
- *                       items:
- *                         $ref: '#/components/schemas/Item'
+ *                       type: object
+ *                       properties:
+ *                         items:
+ *                           type: array
+ *                           items: { $ref: '#/components/schemas/Item' }
+ *                         pagination:
+ *                           type: object
  *       401:
  *         $ref: '#/components/responses/UnauthorizedError'
  *       500:
  *         $ref: '#/components/responses/ServerError'
  */
-router.get('/all', authenticate, asyncHandler(async (req, res) => {
-  const options = {
-    limit: parseInt(req.query.limit) || 50,
-    skip: parseInt(req.query.skip) || 0,
-    sort: req.query.sort || '-createdAt'
-  };
-
+router.get('/all', authenticate, validate(itemListQuerySchema, 'query'), asyncHandler(async (req, res) => {
+  const options = resolveListOptions(req.query, 'name');
   const result = await ItemService.getAll(req.user._id, options);
+
+  if (!result.success) {
+    return sendError(res, result.message, result.statusCode, result.errors);
+  }
+
+  sendSuccess(res, result.data, result.message);
+}));
+
+router.get('/search', authenticate, validate(itemSearchQuerySchema, 'query'), asyncHandler(async (req, res) => {
+  const { q: searchTerm } = req.query;
+  const options = { ...resolveListOptions(req.query, 'name'), search: searchTerm };
+
+  const result = await ItemService.search(searchTerm, req.user._id, options);
 
   if (!result.success) {
     return sendError(res, result.message, result.statusCode, result.errors);
@@ -280,10 +308,19 @@ router.delete('/:id', authenticate, asyncHandler(async (req, res) => {
  *         required: true
  *         schema:
  *           type: string
- *         description: Search term (matches name, description, category)
+ *         description: Search term (matches name and description)
  *         example: design
+ *       - in: query
+ *         name: page
+ *         schema: { type: integer, minimum: 1 }
  *       - $ref: '#/components/parameters/limitParam'
  *       - $ref: '#/components/parameters/skipParam'
+ *       - in: query
+ *         name: sortBy
+ *         schema: { type: string, enum: [name, price] }
+ *       - in: query
+ *         name: sortOrder
+ *         schema: { type: string, enum: [asc, desc] }
  *     responses:
  *       200:
  *         description: Search results returned
@@ -295,9 +332,13 @@ router.delete('/:id', authenticate, asyncHandler(async (req, res) => {
  *                 - type: object
  *                   properties:
  *                     data:
- *                       type: array
- *                       items:
- *                         $ref: '#/components/schemas/Item'
+ *                       type: object
+ *                       properties:
+ *                         items:
+ *                           type: array
+ *                           items: { $ref: '#/components/schemas/Item' }
+ *                         pagination:
+ *                           type: object
  *       400:
  *         description: Search term missing
  *         content:
@@ -309,27 +350,6 @@ router.delete('/:id', authenticate, asyncHandler(async (req, res) => {
  *       500:
  *         $ref: '#/components/responses/ServerError'
  */
-router.get('/search', authenticate, asyncHandler(async (req, res) => {
-  const { q: searchTerm } = req.query;
-
-  if (!searchTerm) {
-    return sendError(res, 'Search term is required', 400);
-  }
-
-  const options = {
-    limit: parseInt(req.query.limit) || 20,
-    skip: parseInt(req.query.skip) || 0
-  };
-
-  const result = await ItemService.search(searchTerm, req.user._id, options);
-
-  if (!result.success) {
-    return sendError(res, result.message, result.statusCode, result.errors);
-  }
-
-  sendSuccess(res, result.data, result.message);
-}));
-
 /**
  * @swagger
  * /api/item/category/{category}:

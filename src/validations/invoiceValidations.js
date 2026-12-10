@@ -63,6 +63,7 @@ const idempotencyKeySchema = Joi.string()
   .pattern(/^[A-Za-z0-9._:-]+$/);
 
 const listQuerySchema = Joi.object({
+  page: Joi.number().integer().min(1).max(10000).optional(),
   limit: Joi.number().integer().min(1).max(100).default(25),
   skip: Joi.number().integer().min(0).max(10000).default(0),
   search: Joi.string().trim().max(100).allow(''),
@@ -72,6 +73,11 @@ const listQuerySchema = Joi.object({
   sortBy: Joi.string().valid('createdAt', 'issued', 'due', 'number', 'total').default('createdAt'),
   sortOrder: Joi.string().valid('asc', 'desc').default('desc'),
 }).custom((query, helpers) => {
+  if (query.page !== undefined) {
+    query.skip = (query.page - 1) * query.limit;
+    if (query.skip > 10000) return helpers.error('any.invalid');
+  }
+  query.page = query.page ?? Math.floor(query.skip / query.limit) + 1;
   const end = query.endDate || new Date();
   const start = query.startDate || new Date(end.getTime() - 366 * 24 * 60 * 60 * 1000);
   if (start > end || end - start > 366 * 24 * 60 * 60 * 1000) {

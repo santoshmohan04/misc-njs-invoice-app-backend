@@ -99,7 +99,11 @@ Returns server health status and basic information.
 - `POST /invoice/send` - Send invoice via email
 - `GET /invoice/statistics` - Get invoice statistics
 
-`GET /invoice/all` accepts `limit` (1–100, default 25), `skip` (0–10000, default 0), `search` (invoice number or customer name/company/email), `status`, `startDate`, `endDate`, `sortBy` (`createdAt`, `issued`, `due`, `number`, `total`), and `sortOrder` (`asc` or `desc`). Date filters use invoice `issued` date. The response includes compact customer, payment and latest delivery summaries plus `{ limit, skip, total, hasMore }` pagination metadata.
+`GET /invoice/all` accepts `page` (1-based), `limit` (1–100, default 25), legacy `skip` (0–10000), `search` (invoice number or merchant-owned customer name/company/email), `status`, `startDate`, `endDate`, `sortBy` (`createdAt`, `issued`, `due`, `number`, `total`), and `sortOrder` (`asc` or `desc`). Page-based requests take precedence over `skip`; date filters use invoice `issued` date. The response includes compact customer, payment and latest delivery summaries plus `{ page, limit, skip, totalItems, totalPages, hasNextPage, hasPreviousPage }` metadata. Legacy `total` and `hasMore` fields remain during client migration.
+
+`GET /customer/all` and `GET /item/all` accept `page`, `limit` (1–100, default 50), legacy `skip`, `search`, `sortBy`, and `sortOrder`. Customer search matches name, email, phone, mobile, and company. Item search matches name and description. Both routes return their existing `customers` or `items` arrays with the shared pagination metadata; all filtering and counting are scoped to the authenticated merchant. Legacy `sort` values remain accepted only from the resource-specific allowlist.
+
+Customer and item lists use `{ merchant, name, _id }` indexes to support tenant filtering and stable name ordering. Case-insensitive substring searches intentionally do not add text indexes: ordinary MongoDB indexes do not accelerate those regex patterns, and the current searchable fields do not justify adding write/storage overhead.
 
 ### Invoice contract (current migration release)
 

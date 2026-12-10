@@ -61,6 +61,7 @@ const CustomerSchema = new Schema({
 })
 
 CustomerSchema.index({email: 1, sweepstakes_id: 1}, {unique: true});
+CustomerSchema.index({ merchant: 1, name: 1, _id: 1 }, { name: 'merchant_name_id_asc' });
 
 CustomerSchema.methods.toJSON = function () {
     const customer = this;
