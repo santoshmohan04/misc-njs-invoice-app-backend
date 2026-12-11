@@ -107,6 +107,9 @@ describe('Repositories Unit Tests', () => {
   });
 
   test('InvoiceRepository, PaymentRepository, and RefreshTokenRepository', async () => {
+    jest.spyOn(Payment.collection, 'findOne').mockResolvedValue(null);
+    jest.spyOn(Payment.collection, 'aggregate').mockReturnValue({ next: jest.fn().mockResolvedValue(null) });
+    jest.spyOn(Invoice.collection, 'aggregate').mockReturnValue({ next: jest.fn().mockResolvedValue(null) });
     jest.spyOn(Invoice, 'findOne').mockReturnValue(chainQuery({ _id: 'inv1' }));
     jest.spyOn(Invoice, 'findOneAndUpdate').mockResolvedValue({ _id: 'inv1' });
     jest.spyOn(InvoiceDelivery, 'findOne').mockReturnValue(chainQuery(null));

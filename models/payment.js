@@ -29,9 +29,14 @@ const PaymentSchema = new Schema({
             return value;
         }
     },
+    statusVersion: { type: Number, min: 0, default: 0 },
+    lastStatusRequest: {
+        expectedVersion: Number,
+        status: String,
+    },
+    lastStatusOrigin: String,
     amount: {
-        min: 0,
-        type: Number,
+        type: Schema.Types.Decimal128,
         required: false,
     },
     currency: {
@@ -50,13 +55,11 @@ const PaymentSchema = new Schema({
         default: Date.now
     },
     amount_paid: {
-        min: 0,
-        type: Number,
+        type: Schema.Types.Decimal128,
         required: true,
     },
     amount_due: {
-        min: 0,
-        type: Number,
+        type: Schema.Types.Decimal128,
         required: true,
     },
     stripePaymentIntentId: {
@@ -67,6 +70,10 @@ const PaymentSchema = new Schema({
         type: String,
         required: false,
         index: true,
+    },
+    lastWebhookEventType: {
+        type: String,
+        required: false,
     },
     processedAt: {
         type: Date,
@@ -96,7 +103,10 @@ PaymentSchema.index({ stripePaymentIntentId: 1 }, {
 PaymentSchema.methods.toJSON = function () {
     const item = this;
     const itemObject = item.toObject();
-    return _.pick(itemObject, ["_id", "merchant", "invoice", "status", "amount", "currency", "method", "paid_on", "amount_paid", "amount_due", "stripePaymentIntentId", "processedAt", "refundedAt", "createdAt", "updatedAt"]);
+    for (const field of ['amount', 'amount_paid', 'amount_due']) {
+        if (itemObject[field] != null) itemObject[field] = itemObject[field].toString();
+    }
+    return _.pick(itemObject, ["_id", "merchant", "invoice", "status", "statusVersion", "amount", "currency", "method", "paid_on", "amount_paid", "amount_due", "stripePaymentIntentId", "processedAt", "refundedAt", "createdAt", "updatedAt"]);
 }
 
 const Payment = mongoose.model('Payment', PaymentSchema, 'payments')

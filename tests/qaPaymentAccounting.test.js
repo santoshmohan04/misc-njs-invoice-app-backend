@@ -10,6 +10,7 @@ jest.mock('nodemailer', () => ({
 const mongoose = require('mongoose');
 const { MongoMemoryReplSet } = require('mongodb-memory-server');
 const request = require('supertest');
+const { toMinorUnits } = require('../src/utils/money');
 
 const integration = process.env.QA_INTERNAL === '1' ? describe : describe.skip;
 
@@ -20,6 +21,7 @@ integration('payment accounting on a disposable replica set', () => {
   let merchant;
   let Invoice;
   let Payment;
+  const versions = new Map();
 
   beforeAll(async () => {
     replicaSet = await MongoMemoryReplSet.create({
@@ -56,6 +58,7 @@ integration('payment accounting on a disposable replica set', () => {
   });
 
   beforeEach(async () => {
+    versions.clear();
     await Payment.deleteMany({});
     await Invoice.deleteMany({});
   });
@@ -72,14 +75,17 @@ integration('payment accounting on a disposable replica set', () => {
     const response = await request(server).post('/api/payment/create')
       .set('Authorization', `Bearer ${token}`)
       .set('Idempotency-Key', `qa-${new mongoose.Types.ObjectId()}`)
-      .send({ invoice: String(invoiceId), amount, currency: 'USD', method: 'cash', status });
+      .send({ invoice: String(invoiceId), amount: String(amount), currency: 'USD', method: 'cash', status });
     expect(response.status).toBe(201);
     return response.body.data.payment;
   }
 
-  function status(paymentId, value) {
-    return request(server).put(`/api/payment/${paymentId}/status`)
-      .set('Authorization', `Bearer ${token}`).send({ status: value });
+  async function status(paymentId, value) {
+    const response = await request(server).put(`/api/payment/${paymentId}/status`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ status: value, expectedVersion: versions.get(paymentId) ?? 0 });
+    if (response.status === 200) versions.set(paymentId, response.body.data.payment.statusVersion);
+    return response;
   }
 
   test('partial completion records the collected amount and outstanding report', async () => {
@@ -87,7 +93,7 @@ integration('payment accounting on a disposable replica set', () => {
     const payment = await create(bill._id, 10);
     expect((await status(payment._id, 'completed')).status).toBe(200);
     expect((await Invoice.findById(bill._id)).status).toBe('issued');
-    expect((await Payment.findById(payment._id)).amount_paid).toBe(10);
+    expect((await Payment.findById(payment._id)).amount_paid.toString()).toBe('10.00');
     const revenue = await request(server).get('/api/reports/revenue').set('Authorization', `Bearer ${token}`);
     const outstanding = await request(server).get('/api/reports/outstanding-balances').set('Authorization', `Bearer ${token}`);
     expect(revenue.status).toBe(200);
@@ -104,8 +110,8 @@ integration('payment accounting on a disposable replica set', () => {
     expect((await status(second._id, 'completed')).status).toBe(200);
     expect((await Invoice.findById(bill._id)).status).toBe('paid');
     expect(await Payment.countDocuments({ invoice: bill._id, status: 'completed' })).toBe(2);
-    expect((await Payment.findById(first._id)).amount_due).toBe(0);
-    expect((await Payment.findById(second._id)).amount_due).toBe(0);
+    expect((await Payment.findById(first._id)).amount_due.toString()).toBe('0.00');
+    expect((await Payment.findById(second._id)).amount_due.toString()).toBe('0.00');
     const revenue = await request(server).get('/api/reports/revenue').set('Authorization', `Bearer ${token}`);
     expect(Number(revenue.body.data.revenueByCurrency[0].totalRevenue)).toBeCloseTo(20.90);
     const outstanding = await request(server).get('/api/reports/outstanding-balances').set('Authorization', `Bearer ${token}`);
@@ -120,7 +126,7 @@ integration('payment accounting on a disposable replica set', () => {
     }
     const payments = await Payment.find({ invoice: bill._id, status: 'completed' });
     expect(payments).toHaveLength(3);
-    expect(payments.reduce((sum, payment) => sum + payment.amount_paid, 0)).toBeCloseTo(20.90);
+    expect(payments.reduce((sum, payment) => sum + toMinorUnits(payment.amount_paid, 2), 0n)).toBe(2090n);
     expect((await Invoice.findById(bill._id)).status).toBe('paid');
   });
 
@@ -130,14 +136,14 @@ integration('payment accounting on a disposable replica set', () => {
     expect((await status(payment._id, 'completed')).status).toBe(200);
     expect((await status(payment._id, 'completed')).status).toBe(200);
     expect((await Invoice.findById(bill._id)).status).toBe('paid');
-    expect((await Payment.findById(payment._id)).amount_paid).toBeCloseTo(20.90);
+    expect((await Payment.findById(payment._id)).amount_paid.toString()).toBe('20.90');
   });
 
   test('a payment created completed records its collected amount', async () => {
     const bill = await invoice();
     const payment = await create(bill._id, 10, 'completed');
     expect((await Invoice.findById(bill._id)).status).toBe('issued');
-    expect((await Payment.findById(payment._id)).amount_paid).toBe(10);
+    expect((await Payment.findById(payment._id)).amount_paid.toString()).toBe('10.00');
   });
 
   test('reports preserve partial revenue and the remaining outstanding balance', async () => {
@@ -158,15 +164,15 @@ integration('payment accounting on a disposable replica set', () => {
     const payment = await create(bill._id, 10);
     expect((await status(payment._id, value)).status).toBe(200);
     expect((await Invoice.findById(bill._id)).status).toBe('issued');
-    expect((await Payment.findById(payment._id)).amount_paid).toBe(0);
-    expect((await Payment.findById(payment._id)).amount_due).toBe(20.90);
+    expect((await Payment.findById(payment._id)).amount_paid.toString()).toBe('0');
+    expect((await Payment.findById(payment._id)).amount_due.toString()).toBe('20.90');
   });
 
   test('overpayment is rejected without changing the payment or invoice', async () => {
     const bill = await invoice();
     const overpayment = await request(server).post('/api/payment/create')
       .set('Authorization', `Bearer ${token}`).set('Idempotency-Key', 'qa-overpayment')
-      .send({ invoice: String(bill._id), amount: 21, currency: 'USD' });
+      .send({ invoice: String(bill._id), amount: '21', currency: 'USD' });
     expect(overpayment.status).toBe(409);
     const payment = await create(bill._id, 15);
     const other = await create(bill._id, 10);
@@ -181,28 +187,113 @@ integration('payment accounting on a disposable replica set', () => {
     await Invoice.updateOne({ _id: yen._id }, { $set: { currency: 'JPY', currencyPrecision: 0 } });
     const fractional = await request(server).post('/api/payment/create')
       .set('Authorization', `Bearer ${token}`).set('Idempotency-Key', 'qa-yen-payment')
-      .send({ invoice: String(yen._id), amount: 10.5, currency: 'JPY' });
+      .send({ invoice: String(yen._id), amount: '10.5', currency: 'JPY' });
     expect(fractional.status).toBe(400);
     expect(await Payment.countDocuments({ invoice: yen._id })).toBe(0);
+    const wholeYen = await request(server).post('/api/payment/create')
+      .set('Authorization', `Bearer ${token}`).set('Idempotency-Key', 'qa-whole-yen-payment')
+      .send({ invoice: String(yen._id), amount: '1', currency: 'JPY' });
+    expect(wholeYen.status).toBe(201);
+    expect((await status(wholeYen.body.data.payment._id, 'completed')).status).toBe(200);
+    expect((await Invoice.findById(yen._id)).amount_due.toString()).toBe('19');
     const dinar = await invoice('20.900');
     await Invoice.updateOne({ _id: dinar._id }, { $set: { currency: 'KWD', currencyPrecision: 3 } });
     const small = await request(server).post('/api/payment/create')
       .set('Authorization', `Bearer ${token}`).set('Idempotency-Key', 'qa-dinar-payment')
-      .send({ invoice: String(dinar._id), amount: 0.001, currency: 'KWD' });
+      .send({ invoice: String(dinar._id), amount: '0.001', currency: 'KWD' });
     expect(small.status).toBe(201);
     expect((await status(small.body.data.payment._id, 'completed')).status).toBe(200);
     const saved = await Invoice.findById(dinar._id);
     expect(saved.amount_paid.toString()).toBe('0.001');
     expect(saved.amount_due.toString()).toBe('20.899');
     const dollars = await invoice('20.00');
-    const dollarPayment = await create(dollars._id, 1);
+    const dollarPayment = await create(dollars._id, '0.01');
     expect((await status(dollarPayment._id, 'completed')).status).toBe(200);
+    expect((await Invoice.findById(dollars._id)).amount_due.toString()).toBe('19.99');
     const revenue = await request(server).get('/api/reports/revenue').set('Authorization', `Bearer ${token}`);
     expect(Object.fromEntries(revenue.body.data.revenueByCurrency.map((row) => [row.currency, Number(row.totalRevenue)])))
-      .toEqual({ KWD: 0.001, USD: 1 });
+      .toEqual({ JPY: 1, KWD: 0.001, USD: 0.01 });
     const statistics = await request(server).get('/api/payment/statistics/overview').set('Authorization', `Bearer ${token}`);
     expect(statistics.body.data.totalAmount).toBeNull();
-    expect(statistics.body.data.byCurrency).toHaveLength(2);
+    expect(statistics.body.data.byCurrency).toHaveLength(3);
+  });
+
+  test('large decimal payment is exact in storage, invoice, and revenue', async () => {
+    const bill = await invoice('12345678901234.56');
+    const unsafeNumber = await request(server).post('/api/payment/create')
+      .set('Authorization', `Bearer ${token}`).set('Idempotency-Key', 'unsafe-numeric-amount')
+      .send({ invoice: String(bill._id), amount: 12345678901234.56, currency: 'USD' });
+    expect(unsafeNumber.status).toBe(400);
+    const payment = await create(bill._id, '12345678901234.56');
+    expect(payment.amount).toBe('12345678901234.56');
+    expect((await status(payment._id, 'completed')).status).toBe(200);
+    const raw = await Payment.collection.findOne({ _id: new mongoose.Types.ObjectId(payment._id) });
+    expect(raw.amount._bsontype).toBe('Decimal128');
+    expect(raw.amount_paid.toString()).toBe('12345678901234.56');
+    expect((await Invoice.findById(bill._id)).amount_paid.toString()).toBe('12345678901234.56');
+    const revenue = await request(server).get('/api/reports/revenue').set('Authorization', `Bearer ${token}`);
+    expect(revenue.status).toBe(200);
+    expect(revenue.body.data.revenueByCurrency[0].totalRevenue).toBe('12345678901234.56');
+  });
+
+  test.each([
+    ['missing', { amount: 10 }],
+    ['legacy double', { amount: 10, amount_paid: 10 }],
+  ])('%s historical collection is not inferred or silently converted', async (_label, fields) => {
+    const bill = await invoice();
+    const raw = {
+      invoice: bill._id, merchant: new mongoose.Types.ObjectId(merchant), status: 'completed',
+      currency: 'USD', ...fields,
+    };
+    const inserted = await Payment.collection.insertOne(raw);
+    const before = await Payment.collection.findOne({ _id: inserted.insertedId });
+    const pending = await request(server).post('/api/payment/create')
+      .set('Authorization', `Bearer ${token}`).set('Idempotency-Key', `history-${inserted.insertedId}`)
+      .send({ invoice: String(bill._id), amount: '1', currency: 'USD', method: 'cash' });
+    expect(pending.status).toBe(409);
+    expect(pending.body.code).toBe('ACCOUNTING_RECONCILIATION_REQUIRED');
+    const revenue = await request(server).get('/api/reports/revenue').set('Authorization', `Bearer ${token}`);
+    expect(revenue.status).toBe(409);
+    expect(revenue.body.code).toBe('ACCOUNTING_RECONCILIATION_REQUIRED');
+    expect(await Payment.collection.findOne({ _id: inserted.insertedId })).toEqual(before);
+    const saved = await Invoice.findById(bill._id);
+    expect(saved.amount_paid.toString()).toBe('0');
+    expect(saved.amount_due.toString()).toBe('20.90');
+  });
+
+  test('currency-mismatched historical payments block reports and new settlement', async () => {
+    const bill = await invoice();
+    await Payment.collection.insertOne({
+      invoice: bill._id, merchant: new mongoose.Types.ObjectId(merchant), status: 'completed',
+      amount: mongoose.Types.Decimal128.fromString('10'),
+      amount_paid: mongoose.Types.Decimal128.fromString('10'),
+      amount_due: mongoose.Types.Decimal128.fromString('10.90'), currency: 'EUR',
+    });
+    const response = await request(server).get('/api/reports/revenue').set('Authorization', `Bearer ${token}`);
+    expect(response.status).toBe(409);
+    expect(response.body.code).toBe('ACCOUNTING_RECONCILIATION_REQUIRED');
+    const pending = await request(server).post('/api/payment/create')
+      .set('Authorization', `Bearer ${token}`).set('Idempotency-Key', 'legacy-currency-mismatch')
+      .send({ invoice: String(bill._id), amount: '1', currency: 'USD', method: 'cash' });
+    expect(pending.status).toBe(409);
+  });
+
+  test('paid invoice without settlement evidence is not silently rewritten', async () => {
+    const bill = await invoice();
+    await Invoice.updateOne({ _id: bill._id }, {
+      $set: { status: 'paid', amount_paid: '20.90', amount_due: '0.00' },
+    });
+    const report = await request(server).get('/api/reports/outstanding-balances').set('Authorization', `Bearer ${token}`);
+    expect(report.status).toBe(409);
+    const pending = await request(server).post('/api/payment/create')
+      .set('Authorization', `Bearer ${token}`).set('Idempotency-Key', 'paid-without-payment')
+      .send({ invoice: String(bill._id), amount: '1', currency: 'USD' });
+    expect(pending.status).toBe(409);
+    const saved = await Invoice.findById(bill._id);
+    expect(saved.status).toBe('paid');
+    expect(saved.amount_paid.toString()).toBe('20.90');
+    expect(saved.amount_due.toString()).toBe('0.00');
+    expect(await Payment.countDocuments({ invoice: bill._id })).toBe(0);
   });
 
   test('concurrent completion of one payment collects it once', async () => {
@@ -210,7 +301,7 @@ integration('payment accounting on a disposable replica set', () => {
     const payment = await create(bill._id, 10);
     const results = await Promise.all([status(payment._id, 'completed'), status(payment._id, 'completed')]);
     expect(results.map((result) => result.status)).toEqual([200, 200]);
-    expect((await Payment.findById(payment._id)).amount_paid).toBe(10);
+    expect((await Payment.findById(payment._id)).amount_paid.toString()).toBe('10.00');
     expect((await Invoice.findById(bill._id)).status).toBe('issued');
   });
 
@@ -223,20 +314,20 @@ integration('payment accounting on a disposable replica set', () => {
     const payments = await Payment.find({ invoice: bill._id, status: 'completed' });
     expect(payments).toHaveLength(1);
     const saved = await Invoice.findById(bill._id);
-    expect(saved.amount_paid.toString()).toBe(payments[0].amount.toFixed(2));
-    expect(Number(saved.amount_due.toString())).toBeCloseTo(20.90 - payments[0].amount);
+    expect(toMinorUnits(saved.amount_paid, 2)).toBe(toMinorUnits(payments[0].amount, 2));
+    expect(toMinorUnits(saved.amount_due, 2)).toBe(2090n - toMinorUnits(payments[0].amount, 2));
   });
 
   test('creation idempotency key replays the same record and rejects changed requests', async () => {
     const bill = await invoice();
-    const body = { invoice: String(bill._id), amount: 10, currency: 'USD', method: 'cash' };
+    const body = { invoice: String(bill._id), amount: '10', currency: 'USD', method: 'cash' };
     const send = (payload) => request(server).post('/api/payment/create')
       .set('Authorization', `Bearer ${token}`).set('Idempotency-Key', 'qa-payment-key').send(payload);
     const missing = await request(server).post('/api/payment/create')
       .set('Authorization', `Bearer ${token}`).send(body);
     expect(missing.status).toBe(400);
     const [first, replay] = await Promise.all([send(body), send(body)]);
-    const conflict = await send({ ...body, amount: 11 });
+    const conflict = await send({ ...body, amount: '11' });
     expect([first.status, replay.status, conflict.status]).toEqual([201, 201, 409]);
     expect(first.body.data.payment._id).toBe(replay.body.data.payment._id);
     expect(await Payment.countDocuments({ invoice: bill._id })).toBe(1);
@@ -313,21 +404,26 @@ integration('payment accounting on a disposable replica set', () => {
     expect(indexes.find((index) => index.name === 'unique_stripe_payment_intent').unique).toBe(true);
   });
 
-  test('legacy completed payment participates in later settlement without changing its record', async () => {
+  test('legacy completed payment with unknown collection blocks settlement without changing its record', async () => {
     const bill = await invoice();
     const legacy = await Payment.create({
       invoice: bill._id, merchant, status: 'completed', amount: 10,
       currency: 'USD', amount_paid: 0, amount_due: 20.90,
     });
     await Invoice.updateOne({ _id: bill._id }, { $set: { status: 'paid' } });
-    const remaining = await create(bill._id, 10.90);
-    expect((await Invoice.findById(bill._id)).status).toBe('issued');
-    expect((await status(remaining._id, 'completed')).status).toBe(200);
+    const remaining = await request(server).post('/api/payment/create')
+      .set('Authorization', `Bearer ${token}`).set('Idempotency-Key', 'legacy-unknown-payment')
+      .send({ invoice: String(bill._id), amount: '10.90', currency: 'USD', method: 'cash' });
+    expect(remaining.status).toBe(409);
+    expect(remaining.body.code).toBe('ACCOUNTING_RECONCILIATION_REQUIRED');
     const updated = await Invoice.findById(bill._id);
     expect(updated.status).toBe('paid');
-    expect(updated.amount_paid.toString()).toBe('20.90');
-    expect(updated.amount_due.toString()).toBe('0.00');
-    expect((await Payment.findById(legacy._id)).amount_paid).toBe(0);
+    expect(updated.amount_paid.toString()).toBe('0');
+    expect(updated.amount_due.toString()).toBe('20.90');
+    expect((await Payment.findById(legacy._id)).amount_paid.toString()).toBe('0');
+    const revenue = await request(server).get('/api/reports/revenue').set('Authorization', `Bearer ${token}`);
+    expect(revenue.status).toBe(409);
+    expect(revenue.body.code).toBe('ACCOUNTING_RECONCILIATION_REQUIRED');
   });
 
   test('migration stops before removing invoice uniqueness when provider references conflict', async () => {
@@ -361,7 +457,7 @@ integration('payment accounting on a disposable replica set', () => {
     expect((await status(payment._id, 'completed')).status).toBe(200);
     expect((await status(payment._id, 'cancelled')).status).toBe(200);
     expect((await Invoice.findById(bill._id)).status).toBe('issued');
-    expect((await Payment.findById(payment._id)).amount_paid).toBe(0);
+    expect((await Payment.findById(payment._id)).amount_paid.toString()).toBe('0');
   });
 
   test('refund events are not acknowledged without accounting reconciliation', async () => {

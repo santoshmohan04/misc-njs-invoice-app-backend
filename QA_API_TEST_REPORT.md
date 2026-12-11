@@ -524,3 +524,24 @@ deleted or backfilled by this script. Verify MongoDB index compatibility
 invoice totals/statuses and payment values, and validate reports before
 restarting writers. A complete backfill implementation and production
 reconciliation remain outstanding.
+
+## Phase 5 - independent audit: FAIL
+
+The fresh default, payment replica-set, internal API, standalone rejection,
+index and existing billing Jest runs passed, but independent disposable-data
+checks reproduced five release-blocking defects: stale failure webhook
+reverses a completed payment, unknown historical collection is guessed,
+`refund.created` is acknowledged without accounting, an archived reversal
+hides an outstanding balance, and a large accepted payment loses cents in
+revenue reporting. Provider charging remains unavailable (503). A delayed
+completion after reversal also cannot be distinguished from an intended new
+completion.
+
+The synthetic migration report identifies all six requested anomaly
+categories; configured/production data and actual mobile compatibility were
+not tested. See [QA_PAYMENT_PHASE5_AUDIT.md](QA_PAYMENT_PHASE5_AUDIT.md) for
+actual HTTP codes, expected and persisted balances, separate test counts,
+findings, limitations and release gates, and
+[QA_PAYMENT_MIGRATION_DRY_RUN.md](QA_PAYMENT_MIGRATION_DRY_RUN.md) for the
+fixture-only dry run. The Phase 4 broad statement that refund callbacks return
+503 applies to `charge.refunded`, not every refund event type.

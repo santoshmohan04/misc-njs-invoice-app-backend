@@ -54,7 +54,7 @@ describe('Billing Services Unit Tests', () => {
 
       jest.spyOn(PaymentSettlementService, 'updateStatus').mockResolvedValueOnce({ _id: PAYMENT_ID, status: 'completed' });
       jest.spyOn(AuditService, 'log').mockResolvedValueOnce({});
-      expect((await PaymentService.updateStatus(PAYMENT_ID, 'completed', MERCHANT_ID)).success).toBe(true);
+      expect((await PaymentService.updateStatus(PAYMENT_ID, 'completed', MERCHANT_ID, 0)).success).toBe(true);
 
       jest.spyOn(paymentRepository, 'getStatistics').mockResolvedValueOnce({ totalPayments: 2 });
       expect((await PaymentService.getStatistics(MERCHANT_ID)).success).toBe(true);
@@ -90,6 +90,9 @@ describe('Billing Services Unit Tests', () => {
 
   describe('ReportingService', () => {
     test('all 6 analytics aggregations execute with bounded date range', async () => {
+      jest.spyOn(Payment.collection, 'findOne').mockResolvedValue(null);
+      jest.spyOn(Payment.collection, 'aggregate').mockReturnValue({ next: jest.fn().mockResolvedValue(null) });
+      jest.spyOn(Invoice.collection, 'aggregate').mockReturnValue({ next: jest.fn().mockResolvedValue(null) });
       const invAgg = jest.spyOn(Invoice, 'aggregate').mockResolvedValue([{ bucket: 'current' }]);
       const payAgg = jest.spyOn(Payment, 'aggregate').mockResolvedValue([{ total: 100 }]);
 
@@ -107,7 +110,9 @@ describe('Billing Services Unit Tests', () => {
 
   describe('StripeWebhookService', () => {
     test('handles duplicate, payment_intent.succeeded, payment_intent.payment_failed, and unknown', async () => {
-      jest.spyOn(ProcessedWebhookEvent, 'findOne').mockResolvedValueOnce({ _id: 'e1' });
+      jest.spyOn(PaymentSettlementService, 'processProviderEvent')
+        .mockResolvedValueOnce({ processed: false, duplicate: true })
+        .mockResolvedValue({ processed: true, duplicate: false });
       expect(await StripeWebhookService.processEvent({ id: 'evt_dup', type: 'payment_intent.succeeded' })).toEqual({
         processed: false,
         duplicate: true,
@@ -115,8 +120,6 @@ describe('Billing Services Unit Tests', () => {
 
       jest.spyOn(ProcessedWebhookEvent, 'findOne').mockResolvedValue(null);
       jest.spyOn(ProcessedWebhookEvent, 'create').mockResolvedValue({});
-      jest.spyOn(paymentRepository, 'findById').mockResolvedValue({ _id: PAYMENT_ID, invoice: INVOICE_ID, merchant: MERCHANT_ID, status: 'pending', amount: 50, currency: 'USD' });
-      jest.spyOn(PaymentSettlementService, 'updateStatus').mockResolvedValue({});
 
       const s = await StripeWebhookService.processEvent({
         id: 'evt_1',

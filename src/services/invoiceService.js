@@ -313,7 +313,7 @@ class InvoiceService {
         amount_due: invoice.amount_due?.toString() ?? null,
         currency: invoice.currency || null,
         currencyPrecision: invoice.currencyPrecision ?? null,
-        payment: invoice.payment ? { status: invoice.payment.status, amountDue: invoice.payment.amount_due, amountPaid: invoice.payment.amount_paid, currency: invoice.payment.currency } : null,
+        payment: invoice.payment ? { status: invoice.payment.status, amountDue: invoice.payment.amount_due?.toString(), amountPaid: invoice.payment.amount_paid?.toString(), currency: invoice.payment.currency } : null,
         delivery: result.deliveries.get(String(invoice._id)) || null,
         createdAt: invoice.createdAt,
       }));
@@ -411,6 +411,9 @@ class InvoiceService {
 
     } catch (error) {
       Logger.error('Get invoice statistics failed', { error: error.message, merchantId });
+      if (error.code === 'ACCOUNTING_RECONCILIATION_REQUIRED') {
+        return createErrorResponse(error.message, 409, { code: error.code });
+      }
       return createErrorResponse('Failed to retrieve statistics', 500);
     }
   }

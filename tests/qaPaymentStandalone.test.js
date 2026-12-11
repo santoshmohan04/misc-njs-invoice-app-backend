@@ -45,7 +45,7 @@ integration('standalone MongoDB rejects settlement without partial writes', asyn
       currency: 'USD', amount_paid: 0, amount_due: 20.90,
     });
     const response = await request(server).put(`/api/payment/${payment._id}/status`)
-      .set('Authorization', `Bearer ${token}`).send({ status: 'completed' });
+      .set('Authorization', `Bearer ${token}`).send({ status: 'completed', expectedVersion: 0 });
     expect(response.status).toBe(503);
     expect(response.body.code).toBe('TRANSACTIONS_REQUIRED');
     expect((await Payment.findById(payment._id)).status).toBe('pending');

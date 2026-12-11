@@ -232,12 +232,12 @@ integration('isolated internal API integration', () => {
   test('payment records, ownership, validation and reporting', async () => {
     const created = await http('post', '/api/payment/create', {
       token: users.a.token, headers: { 'Idempotency-Key': 'qa-payment-001' },
-      body: { invoice: state.invoice, amount: 10, currency: 'USD', method: 'cash' }, expected: 201,
+      body: { invoice: state.invoice, amount: '10', currency: 'USD', method: 'cash' }, expected: 201,
     });
     state.payment = created.body.data.payment._id;
     await http('post', '/api/payment/create', {
       token: users.a.token, headers: { 'Idempotency-Key': 'qa-payment-002' },
-      body: { invoice: state.invoice, amount: 10 }, expected: 201,
+      body: { invoice: state.invoice, amount: '10' }, expected: 201,
     });
     await http('post', '/api/payment/create', {
       token: users.a.token, body: { invoice: state.invoice, amount: -1 }, expected: 400,
@@ -245,7 +245,7 @@ integration('isolated internal API integration', () => {
     await http('get', '/api/payment/all', { token: users.a.token, expected: 200 });
     await http('get', `/api/payment/${state.payment}`, { token: users.a.token, expected: 200 });
     await http('get', `/api/payment/${state.payment}`, { token: users.b.token, expected: 404 });
-    await http('put', `/api/payment/${state.payment}/status`, { token: users.b.token, body: { status: 'failed' }, expected: 404 });
+    await http('put', `/api/payment/${state.payment}/status`, { token: users.b.token, body: { status: 'failed', expectedVersion: 0 }, expected: 404 });
     await http('get', '/api/payment/status/pending', { token: users.a.token, expected: 200 });
     await http('put', `/api/payment/${state.payment}/status`, { token: users.a.token, body: { status: 'invalid' }, expected: 400 });
     await http('get', '/api/payment/statistics/overview', { token: users.a.token, expected: 200 });
@@ -261,25 +261,25 @@ integration('isolated internal API integration', () => {
     }
     await http('get', '/api/reports/revenue?startDate=not-a-date', { token: users.a.token, expected: 400 });
     const { Payment } = require('../models/payment');
-    expect((await Payment.findById(state.payment).lean()).amount).toBe(10);
+    expect((await Payment.findById(state.payment).lean()).amount.toString()).toBe('10');
   });
 
   test('partial payment must not mark the entire invoice paid', async () => {
     await http('put', `/api/payment/${state.payment}/status`, {
-      token: users.a.token, body: { status: 'completed' }, expected: 200,
+      token: users.a.token, body: { status: 'completed', expectedVersion: 0 }, expected: 200,
     });
     const { Invoice } = require('../models/invoice');
     const { Payment } = require('../models/payment');
     const invoice = await Invoice.findById(state.invoice).lean();
     const payment = await Payment.findById(state.payment).lean();
-    expect(payment.amount).toBeLessThan(Number(invoice.total.toString()));
+    expect(Number(payment.amount.toString())).toBeLessThan(Number(invoice.total.toString()));
     expect(invoice.status).not.toBe('paid');
   });
 
   test('completed payment persists the amount collected', async () => {
     const { Payment } = require('../models/payment');
     const payment = await Payment.findById(state.payment).lean();
-    expect(payment.amount_paid).toBe(10);
+    expect(payment.amount_paid.toString()).toBe('10.00');
   });
 
   test('archive invoice and retrieve persisted status', async () => {

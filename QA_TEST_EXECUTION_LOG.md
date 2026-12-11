@@ -318,3 +318,174 @@ prevented removal of the old unique invoice index. Deployment requires
 maintenance, backup, historical reconciliation and client updates for the
 new required payment idempotency key and reporting contracts. See the Phase 4
 report for the migration gate and limitations.
+
+## Phase 5 - separate final execution results
+
+Each Jest invocation used synthetic credentials and either an unreachable
+loopback MongoDB URL or a disposable loopback MongoDB. Integration suites
+mocked Stripe and email. No live server was targeted. The following are the
+actual final terminal summary lines; the runs overlap and must not be added.
+
+### Default: `npm test -- --silent`
+
+```text
+Test Suites: 5 skipped, 18 passed, 18 of 23 total
+Tests:       137 skipped, 124 passed, 261 total
+Snapshots:   0 total
+Time:        36.145 s, estimated 118 s
+```
+
+Exit 0. Jest additionally warned that it did not exit one second after the
+run due to possible asynchronous operations.
+
+### Accounting: `npx jest qaPaymentAccounting --runInBand --silent`
+
+```text
+Test Suites: 1 passed, 1 total
+Tests:       23 passed, 23 total
+Snapshots:   0 total
+Time:        18.652 s, estimated 44 s
+```
+
+Exit 0. The suite includes payment index migration tests.
+
+### Internal: `npx jest qaInternalIntegration --runInBand --silent`
+
+```text
+Test Suites: 1 passed, 1 total
+Tests:       14 passed, 14 total
+Snapshots:   0 total
+Time:        16.636 s
+```
+
+Exit 0; the full log includes sanitized request-by-request HTTP codes.
+
+### Standalone: `npx jest qaPaymentStandalone --runInBand --silent`
+
+```text
+Test Suites: 1 passed, 1 total
+Tests:       1 passed, 1 total
+Snapshots:   0 total
+Time:        14.233 s
+```
+
+Exit 0; settlement was correctly rejected with 503 without partial writes.
+
+### Indexes: `npx jest qaIndexes --runInBand --silent`
+
+```text
+Test Suites: 1 passed, 1 total
+Tests:       3 passed, 3 total
+Snapshots:   0 total
+Time:        11.77 s
+```
+
+Exit 0; the existing non-unique User email-index scenario remains a manual
+migration blocker, not an automatically repaired index.
+
+### Existing payment and billing tests
+
+Command: `npx jest --runTestsByPath tests\payment.test.js tests\invoicePayment.test.js tests\servicesBilling.test.js --runInBand --silent`
+
+```text
+Test Suites: 3 passed, 3 total
+Tests:       16 passed, 16 total
+Snapshots:   0 total
+Time:        12.915 s
+```
+
+Exit 0.
+
+### Independent probes
+
+The final disposable replica-set script exited 0 after emitting
+`AUDIT_COMPLETE {"observations":15}`: **9 PASS, 5 FAIL, 1 RISK**, not Jest
+tests. It recorded exact payment documents, invoice values, HTTP statuses,
+report outputs and six synthetic migration anomaly categories. A `refund.created`
+webhook used a stubbed signature constructor. Full results and interpretation:
+[QA_PAYMENT_PHASE5_AUDIT.md](QA_PAYMENT_PHASE5_AUDIT.md).
+
+Earlier audit-script attempts failed first because a synthetic registration
+email had an invalid TLD, then twice because a numeric-equality assertion
+required a particular decimal string scale (`0.001` versus
+`0.00100000000000000`, and similarly `20.899`). Those were harness/format
+errors, not application failures; the final script compares numeric text
+without requiring identical trailing zeroes. The five final FAIL observations
+remain genuine observed accounting/policy failures.
+
+Full terminal output, JSON test results and the standalone probe script are
+preserved under the current session's `files` directory:
+
+`C:\Users\stami\.copilot\session-state\01ebe9ac-cfd7-4495-9c8f-1557be9efa68\files`
+
+Logs are `phase5-default.log`, `phase5-accounting.log`, `phase5-internal.log`,
+`phase5-standalone.log`, `phase5-indexes.log`, `phase5-billing.log`, and
+`phase5-independent-final2.log`. PowerShell's `NativeCommandError` wrapper
+around Jest stderr in those logs did not indicate a nonzero process exit.
+No actual historical or production MongoDB was accessed; real provider,
+email, and deployed mobile UI flows remain untested.
+
+## Phase 6 - final isolated runs
+
+The final runs used synthetic environment values, `QA_LIVE=0`, an unreachable
+loopback `MONGODB_URL` until each disposable test server supplies its own URI,
+and a session-only Jest config that mocks dotenv, Stripe and Nodemailer.
+`QA_INTERNAL=0` for default, refund and billing; `QA_INTERNAL=1` for the
+replica-set, standalone and index runs. No real provider or SMTP call was made.
+The config is
+`C:\Users\stami\.copilot\session-state\01ebe9ac-cfd7-4495-9c8f-1557be9efa68\files\phase6JestConfig.cjs`.
+
+Each command was a separate invocation, captured to its own log:
+
+```powershell
+npx jest --config $config --runInBand --silent
+npx jest --config $config --runInBand --silent --runTestsByPath tests\qaPaymentAccounting.test.js
+npx jest --config $config --runInBand --silent --runTestsByPath tests\qaPaymentWebhookIntegrity.test.js
+npx jest --config $config --runInBand --silent --runTestsByPath tests\paymentRefundIntegrity.test.js
+npx jest --config $config --runInBand --silent --runTestsByPath tests\qaInternalIntegration.test.js
+npx jest --config $config --runInBand --silent --runTestsByPath tests\qaPaymentStandalone.test.js
+npx jest --config $config --runInBand --silent --runTestsByPath tests\qaIndexes.test.js
+npx jest --config $config --runInBand --silent --runTestsByPath tests\payment.test.js tests\invoicePayment.test.js tests\servicesBilling.test.js
+```
+
+Final terminal summaries:
+
+```text
+default:    Test Suites: 6 skipped, 19 passed, 19 of 25 total
+            Tests:       150 skipped, 131 passed, 281 total
+accounting: Test Suites: 1 passed, 1 total
+            Tests:       28 passed, 28 total
+webhook:    Test Suites: 1 passed, 1 total
+            Tests:       8 passed, 8 total
+refund:     Test Suites: 1 passed, 1 total
+            Tests:       7 passed, 7 total
+internal:   Test Suites: 1 passed, 1 total
+            Tests:       14 passed, 14 total
+standalone: Test Suites: 1 passed, 1 total
+            Tests:       1 passed, 1 total
+indexes:    Test Suites: 1 passed, 1 total
+            Tests:       3 passed, 3 total
+billing:    Test Suites: 3 passed, 3 total
+            Tests:       16 passed, 16 total
+```
+
+Every invocation exited 0; all failed counts are zero. Results overlap and
+must not be summed. Full output is in the session `files` directory under
+`phase6-final-default.log`, `phase6-final-accounting.log`,
+`phase6-final-webhook.log`, `phase6-final-refund.log`,
+`phase6-final-internal.log`, `phase6-final-standalone.log`,
+`phase6-final-indexes.log`, and `phase6-final-billing.log`.
+PowerShell can wrap native stderr as `NativeCommandError`; the process exit
+codes above were captured separately.
+
+Earlier, a full-suite run during ongoing edits failed: 18 suites passed,
+1 failed, 6 skipped; 130 tests passed, 1 failed, 148 skipped. The repository
+unit test timed out because the new reconciliation preflight was not mocked;
+the mock was added and the final run above passed. Earlier pre-fix refund and
+webhook regressions also failed as documented in the Phase 6 report. These
+results are not hidden by the later pass.
+
+`git diff --check` passed; explicitly checked newly added Phase 6 report and
+test files also had no trailing whitespace. Production data, real signatures,
+external services, actual mobile flows and production deployment are
+**NOT TESTED/BLOCKED**.

@@ -5,7 +5,7 @@
 
 const { Payment } = require('../../models/payment');
 const BaseRepository = require('./baseRepository');
-const { completedPaymentAmount } = require('../utils/paymentAccounting');
+const { assertReconciledPayments, completedPaymentAmount } = require('../utils/paymentAccounting');
 
 class PaymentRepository extends BaseRepository {
   constructor() {
@@ -41,6 +41,7 @@ class PaymentRepository extends BaseRepository {
    * @returns {Promise<Object>} Statistics object
    */
   async getStatistics(merchantId) {
+    await assertReconciledPayments(merchantId);
     const pipeline = [
       { $match: { merchant: new (require('mongoose').Types.ObjectId)(merchantId) } },
       { $addFields: { currency: { $toUpper: '$currency' } } },

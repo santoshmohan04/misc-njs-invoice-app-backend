@@ -30,9 +30,14 @@ Canonical `/api/...` endpoints and their legacy aliases share the same general
 per-IP rate-limit counter. Route-specific authentication and recovery limits
 continue to apply independently.
 
-Stripe `charge.refunded` webhooks return 503 until refund accounting is
-implemented. They are not recorded as processed; operators must reconcile them
-manually, and the sender may retry.
+Stripe `charge.refunded`, `charge.refund.*` and `refund.*` webhooks return 503
+until refund accounting is implemented. No processed marker is inserted;
+operators must reconcile them manually and the sender may retry. Signed
+`payment_intent.succeeded` and `payment_intent.payment_failed` events are
+validated and recorded with the payment transaction. A failure arriving after
+success is safely ignored; success after an earlier provider failure can
+settle the payment. Conflicting events after a manual transition require
+manual reconciliation. Other event types are acknowledged as ignored.
 
 ## Response Format
 All responses follow a consistent format:
@@ -167,7 +172,7 @@ All three searches escape regex metacharacters, but unanchored case-insensitive 
 - Create and update both check that the referenced customer and every item belong to the authenticated merchant. Update is scoped by both invoice ID and merchant. The customer identity, invoice number, merchant, and payment relationship cannot be changed by the update endpoint.
 - Create/update totals are calculated server-side. Submit customer, issue/due dates, item IDs, quantities, and optional fixed amount `discount`. New lines use catalogue price and tax rate. On draft updates, include the saved line's `lineId` (the item subdocument `_id`) to retain its saved price, description and tax rate; a stable `clientLineKey` identifies a new line across create recovery. Older requests without either identifier match existing lines by item and occurrence. Updates retain the draft currency; adding a new catalogue line is rejected if the current business currency differs. Changes to quantities or the invoice discount recalculate proportional line discounts and per-line tax. Submitted subtotal/total values are ignored. Monetary values are returned as decimal strings alongside `currency` and `currencyPrecision`.
 - When a local draft is restored, its unsaved quantities, discount and new lines take precedence, while saved line identities and financial values come from the server. Missing or ambiguous saved lines block recovery rather than silently changing prices.
-- Invoice lifecycle is `draft` → `issued` → `paid`, with permitted `void`/`archived` transitions described in `docs/BACKEND_CHANGE_PLAN.md`. Partial payments are not currently supported. Issued accounting fields cannot be edited; void/archive retain history. Payment completion marks an issued invoice paid; refunds do not erase paid history.
+- Invoice lifecycle is `draft` → `issued` → `paid`, with permitted `void`/`archived` transitions described in `docs/BACKEND_CHANGE_PLAN.md`. Multiple partial payments are supported; an issued invoice becomes paid when its full balance is collected. Issued accounting fields cannot be edited. A reversal after archival leaves the invoice archived, flags `archivedReversalOutstanding`, and includes the restored debt in outstanding and aging reports rather than silently reopening the invoice.
 - Draft snapshots capture business, customer and item details. First send freezes `issuedSnapshot`; PDF exports use that snapshot and issued invoices cannot be edited. For older snapshots without business details, or invoices without snapshots, exports identify unavailable historical details rather than substituting current profile, customer or catalogue data. Legacy exports use saved amounts where available.
 - Invoice detail and PDF retrieval allow deleted customer or item references only when the invoice has a complete historical customer, line and totals snapshot. Existing references must still belong to the invoice merchant; incomplete legacy snapshots cannot replace missing references.
 - `POST /invoice/send` requires its own idempotency key. It returns a delivery DTO; `GET /invoice/:invoiceId/delivery` retrieves account-scoped delivery history. States are `queued`, `sending`, `sent`, `failed`, and `outcome_unknown`. `sent` means the provider accepted the target recipient. Definite failures can be intentionally retried with a new key; an unknown outcome remains locked pending operator reconciliation.
@@ -180,12 +185,19 @@ All three searches escape regex metacharacters, but unanchored case-insensitive 
 
 ### Reporting semantics
 
-- Reporting date filters are UTC instants and are capped at 366 days; omitted ranges default to the most recent 366 days.
+- Reporting date filters are UTC instants and are capped at 366 days. Omitted ranges default to the most recent 366 days except outstanding balances and invoice aging, which include all issue dates when no range is supplied.
 - Revenue uses payment `paid_on`, then `processedAt`, then `createdAt` for legacy records; completed payments only. Monthly trends group in UTC.
 - Payment analytics use the same date basis and include all payment statuses.
-- Invoice aging uses invoice `issued` date for the requested range, includes issued invoices only, and buckets outstanding balances by UTC elapsed days past `due`.
-- Outstanding balance includes issued invoices only. Top customers groups invoice totals by currency, excludes void/archived invoices, and can include legacy records without a status until those records are reviewed.
+- Invoice aging uses invoice `issued` date for an explicit range and buckets outstanding balances by UTC elapsed days past `due`.
+- Outstanding and aging include issued invoices and archived invoices flagged after a payment reversal. Top customers and invoice statistics also include these flagged archived invoices; other archived and void invoices remain excluded.
 - Aggregates are returned separately by currency. The API does not convert or sum currencies.
+- Reports and settlement reject ambiguous historical payments or inconsistent
+  invoice balances with 409 `ACCOUNTING_RECONCILIATION_REQUIRED`; the response
+  identifies a record requiring review. Historical BSON double payments require evidence-based
+  reconciliation, not automatic conversion. Prior floating-point precision
+  loss cannot be recovered. The report precheck and aggregation are separate
+  reads: stop legacy writers during reconciliation and do not modify old
+  records concurrently with reporting.
 
 ### Versioning and deprecation
 
@@ -216,13 +228,53 @@ Create request example:
 Send `Idempotency-Key: <opaque-operation-key>` with the request. The successful response contains canonical `data.invoice.number`, calculated decimal-string totals, currency/precision, and snapshot. Item create/update may set `taxRateBps` as an integer.
 
 ### Payments
-- `POST /payment/create` - Create payment
+- `POST /payment/create` - Create an independent payment record for an invoice
 - `GET /payment/all` - Get all payments
 - `GET /payment/:id` - Get payment by ID
 - `PUT /payment/:id/status` - Update payment status
-- `POST /payment/:id/process` - Process payment with Stripe
+- `POST /payment/:id/process` - Provider processing is currently unavailable (503 `PROVIDER_PROCESSING_UNAVAILABLE` for an otherwise valid pending payment)
 - `GET /payment/statistics/overview` - Get payment statistics
 - `GET /payment/status/:status` - Get payments by status
+
+Payment creation requires `Idempotency-Key` (8–128 letters, digits, `.`, `_`,
+`:` or `-`), scoped to the merchant. Reusing the key with the same request
+returns the same payment with 201; a changed request returns 409. A missing or
+invalid key returns 400. Each separate payment needs its own key.
+
+**Client contract changes:** payment-create `amount` is a decimal string, not
+a JSON number. Payment `amount`, `amount_paid`, and `amount_due` are decimal
+strings in responses. New payment amounts are stored as MongoDB Decimal128
+and arithmetic uses integer minor units. Currency precision is enforced; no
+currency conversion is performed. Existing BSON double records are not
+automatically converted or repaired.
+
+Payment amounts must match the invoice currency and its precision. Creating
+or completing a payment that exceeds the then-outstanding balance returns
+409 `PAYMENT_EXCEEDS_BALANCE`. Concurrent pending payment amounts are not
+reservations. Completion collects the payment amount; repeating completion
+without an intervening status change does not collect twice. Updating a
+completed payment to `pending`, `failed`, or `cancelled` reverses its
+accounting. Status updates require `{ "status": "completed", "expectedVersion": 0 }`;
+read `statusVersion` from the payment first. Each accepted transition increments
+the version. An identical retry with the previous version returns 200 only
+while that transition is still the latest; a stale version or a different
+request at the same old version returns 409 `STALE_PAYMENT_STATUS_VERSION`.
+After a conflict, fetch the payment and require an explicit new user action
+before submitting its current version. The invoice balance
+is total minus collected completed payments; partial invoices normally remain
+`issued`. Payment writes require a transaction-capable MongoDB replica set or
+sharded cluster; a standalone server returns 503 `TRANSACTIONS_REQUIRED`.
+
+The invoice list's singular `payment` is one payment, not a sum; use the
+invoice-level `amount_paid` and `amount_due` fields, subject to the known
+historical-data limitations above. Reports return per-currency arrays, including
+`revenueByCurrency`, `outstandingByCurrency`, and payment-statistics
+`byCurrency`; the latter's `totalAmount` is null for multiple currencies.
+
+Before any deployment, review the historical-data and index risks in
+`QA_PAYMENT_MIGRATION_DRY_RUN.md`. The payment index migration changes indexes
+only; it does not reconcile balances. Do not apply it until the data and
+deployment plan have been reviewed and writers safely stopped.
 
 ## Rate Limiting
 - API routes are rate limited to 100 requests per 15 minutes per IP

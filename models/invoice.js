@@ -95,6 +95,7 @@ const InvoiceSchema = new Schema({
         changedAt: { type: Date, required: true, default: Date.now },
     }],
     archivedAt: { type: Date, default: null },
+    archivedReversalOutstanding: { type: Boolean, default: false },
     voidedAt: { type: Date, default: null },
     createIdempotencyKey: { type: String, select: false },
     createRequestHash: { type: String, select: false },
@@ -144,7 +145,7 @@ InvoiceSchema.methods.toJSON = function () {
     return _.pick(invoiceObject, [
         '_id', 'number', 'customer', 'issued', 'due', 'items', 'subtotal', 'discount', 'tax', 'total',
         'currency', 'currencyPrecision', 'status', 'amount_paid', 'amount_due', 'snapshot', 'issuedSnapshot', 'payment', 'payments', 'createdAt', 'updatedAt',
-        'statusHistory', 'archivedAt', 'voidedAt',
+        'statusHistory', 'archivedAt', 'archivedReversalOutstanding', 'voidedAt',
     ]);
 }
 

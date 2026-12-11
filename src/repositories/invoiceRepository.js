@@ -10,7 +10,7 @@ const { Customer } = require('../../models/customer');
 const mongoose = require('mongoose');
 const BaseRepository = require('./baseRepository');
 const { invoiceReferencesAreAccessible } = require('../utils/invoiceSnapshot');
-const { invoicePaymentTotal, outstanding } = require('../utils/paymentAccounting');
+const { assertReconciledPayments, invoicePaymentTotal, outstanding } = require('../utils/paymentAccounting');
 
 class InvoiceRepository extends BaseRepository {
   constructor() {
@@ -306,9 +306,16 @@ class InvoiceRepository extends BaseRepository {
    * @returns {Promise<Object>} Statistics object
    */
   async getStatistics(merchantId) {
+    await assertReconciledPayments(merchantId);
     const mongoose = require('mongoose');
     const pipeline = [
-      { $match: { merchant: new mongoose.Types.ObjectId(merchantId), status: { $nin: ['void', 'archived'] } } },
+      { $match: {
+        merchant: new mongoose.Types.ObjectId(merchantId),
+        $or: [
+          { status: { $nin: ['void', 'archived'] } },
+          { status: 'archived', archivedReversalOutstanding: true },
+        ],
+      } },
       {
         $lookup: {
           from: 'payments',
@@ -328,7 +335,7 @@ class InvoiceRepository extends BaseRepository {
           pendingAmount: {
             $sum: {
               $cond: [
-                { $eq: ['$status', 'issued'] },
+                { $or: [{ $eq: ['$status', 'issued'] }, { $eq: ['$archivedReversalOutstanding', true] }] },
                 outstanding(),
                 0
               ]

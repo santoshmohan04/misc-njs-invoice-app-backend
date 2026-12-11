@@ -366,10 +366,10 @@ describe('All API Controllers & Routes (success & failure scenarios)', () => {
   describe('Payment APIs', () => {
     test('CRUD, status, process, statistics success & failure', async () => {
       jest.spyOn(PaymentService, 'create').mockResolvedValueOnce({ success: true, statusCode: 201, message: 'Created', data: { payment: { _id: VALID_ID } } });
-      expect((await request(app).post('/api/payment/create').send({ invoice: VALID_ID, amount: 50 })).status).toBe(201);
+      expect((await request(app).post('/api/payment/create').send({ invoice: VALID_ID, amount: '50' })).status).toBe(201);
 
       jest.spyOn(PaymentService, 'create').mockResolvedValueOnce({ success: false, statusCode: 400, message: 'Bad' });
-      expect((await request(app).post('/api/payment/create').send({ invoice: VALID_ID, amount: 50 })).status).toBe(400);
+      expect((await request(app).post('/api/payment/create').send({ invoice: VALID_ID, amount: '50' })).status).toBe(400);
 
       jest.spyOn(PaymentService, 'getAll').mockResolvedValueOnce({ success: true, statusCode: 200, message: 'OK', data: { payments: [] } });
       expect((await request(app).get('/api/payment/all')).status).toBe(200);
@@ -384,10 +384,10 @@ describe('All API Controllers & Routes (success & failure scenarios)', () => {
       expect((await request(app).get(`/api/payment/${VALID_ID}`)).status).toBe(404);
 
       jest.spyOn(PaymentService, 'updateStatus').mockResolvedValueOnce({ success: true, statusCode: 200, message: 'OK', data: { payment: {} } });
-      expect((await request(app).put(`/api/payment/${VALID_ID}/status`).send({ status: 'completed' })).status).toBe(200);
+      expect((await request(app).put(`/api/payment/${VALID_ID}/status`).send({ status: 'completed', expectedVersion: 0 })).status).toBe(200);
 
       jest.spyOn(PaymentService, 'updateStatus').mockResolvedValueOnce({ success: false, statusCode: 409, message: 'Conflict' });
-      expect((await request(app).put(`/api/payment/${VALID_ID}/status`).send({ status: 'completed' })).status).toBe(409);
+      expect((await request(app).put(`/api/payment/${VALID_ID}/status`).send({ status: 'completed', expectedVersion: 0 })).status).toBe(409);
 
       jest.spyOn(PaymentService, 'processPayment').mockResolvedValueOnce({ success: true, statusCode: 200, message: 'Processed', data: {} });
       expect((await request(app).post(`/api/payment/${VALID_ID}/process`).send({ paymentMethodId: 'pm_card_visa', type: 'card' })).status).toBe(200);

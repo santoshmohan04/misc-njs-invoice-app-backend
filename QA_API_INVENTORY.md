@@ -155,3 +155,42 @@ is required. `POST /api/payment/:id/process` is currently fail-closed at
 **503**; refund callbacks return **503** for manual reconciliation. These
 are intentional compatibility changes, not release approval. Reporting and
 legacy-migration limitations are detailed in the Phase 4 test report.
+
+## Phase 5 - corrections and compatibility
+
+The payment API still returns 201 for creation/replay, 400 for a missing key,
+409 for key payload conflict or overpayment, 200 for status changes, and 503
+for an otherwise valid provider-process request. Creation requires an
+`Idempotency-Key`; status changes have no separate transition key/version.
+Multiple payment rows exist per invoice, and the invoice list's singular
+payment is not an aggregate. Reports use per-currency arrays; mixed-currency
+payment statistics have null `totalAmount`.
+
+The earlier refund statement is too broad: `charge.refunded` returns 503 in
+the test, but synthetic `refund.created` returned **200** and was marked
+processed without accounting. The audit also reproduced a stale failure-event
+race, unsafe legacy amount inference, hidden archived-invoice debt after
+reversal, and large-amount report rounding. See
+[QA_PAYMENT_PHASE5_AUDIT.md](QA_PAYMENT_PHASE5_AUDIT.md). Mobile client source
+and deployed contract compatibility remain unverified.
+
+## Phase 6 - payment contract supersedes Phase 5
+
+`POST /api/payment/create` requires the existing 8-128 character
+`Idempotency-Key` and a decimal-string `amount`: numeric amounts return 400.
+An identical create retry returns 201, a conflicting key or overpayment returns
+409, and new payment amounts are returned as decimal strings.
+`PUT /api/payment/:id/status` now requires `{status, expectedVersion}`.
+An immediate identical retry returns 200; an obsolete version returns 409
+`STALE_PAYMENT_STATUS_VERSION`. A completion after a reversal requires an
+explicit operation using the current version. Transactions require a replica
+set or sharded cluster.
+
+`POST /api/webhooks/stripe` keeps success/failure event decisions and marker
+writes transactional. Unsupported `charge.refunded`, `charge.refund.*` and
+`refund.*` events return 503 without a processed marker, including retries.
+Payment processing remains disabled at 503. Reports and payment writes can
+return 409 `ACCOUNTING_RECONCILIATION_REQUIRED` for ambiguous historical
+data; outstanding and aging include flagged archived reversals. These
+isolated test results do not establish mobile compatibility or release
+readiness. See [QA_PAYMENT_PHASE6_REPORT.md](QA_PAYMENT_PHASE6_REPORT.md).

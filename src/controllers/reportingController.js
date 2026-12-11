@@ -42,7 +42,7 @@ router.get('/outstanding-balances', authenticate, authorizePermissions('invoice:
 
 router.use((err, req, res, next) => {
   Logger.error('Reporting request failed', { errorName: err.name, errorCode: err.code, correlationId: req.context?.correlationId });
-  return sendError(res, 'Reporting request failed', err.statusCode || 500, { code: 'REPORTING_FAILED' });
+  return sendError(res, err.statusCode === 409 ? err.message : 'Reporting request failed', err.statusCode || 500, { code: err.code === 'ACCOUNTING_RECONCILIATION_REQUIRED' ? err.code : 'REPORTING_FAILED' });
 });
 
 module.exports = router;

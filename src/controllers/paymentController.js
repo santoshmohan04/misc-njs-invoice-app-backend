@@ -15,7 +15,7 @@ const validate = require('../middlewares/validate');
 const asyncHandler = require('../helpers/asyncHandler');
 
 // Validation schemas
-const { createSchema, processSchema } = require('../validations/paymentValidations');
+const { createSchema, processSchema, updateStatusSchema } = require('../validations/paymentValidations');
 const { idParamSchema } = require('../validations/commonValidations');
 
 // Response helpers
@@ -28,9 +28,18 @@ const { sendSuccess, sendError } = require('../helpers/responseHelper');
  *     tags:
  *       - Payments
  *     summary: Create a payment record
- *     description: Creates a new payment record linked to an invoice. Use POST /api/payment/{id}/process to charge the card via Stripe.
+ *     description: Creates an independent payment record. Amount must be a decimal string; provider charging is currently unavailable.
  *     security:
  *       - bearerAuth: []
+ *     parameters:
+ *       - in: header
+ *         name: Idempotency-Key
+ *         required: true
+ *         schema:
+ *           type: string
+ *           minLength: 8
+ *           maxLength: 128
+ *           pattern: '^[A-Za-z0-9._:-]+$'
  *     requestBody:
  *       required: true
  *       content:
@@ -39,7 +48,7 @@ const { sendSuccess, sendError } = require('../helpers/responseHelper');
  *             $ref: '#/components/schemas/PaymentCreateRequest'
  *           example:
  *             invoice: "64a1b2c3d4e5f6a7b8c9d0e5"
- *             amount: 285.00
+ *             amount: "285.00"
  *             currency: USD
  *             method: card
  *             status: pending
@@ -54,11 +63,18 @@ const { sendSuccess, sendError } = require('../helpers/responseHelper');
  *                 - type: object
  *                   properties:
  *                     data:
- *                       $ref: '#/components/schemas/Payment'
+ *                       type: object
+ *                       properties:
+ *                         payment:
+ *                           $ref: '#/components/schemas/Payment'
  *       400:
  *         $ref: '#/components/responses/ValidationError'
  *       401:
  *         $ref: '#/components/responses/UnauthorizedError'
+ *       409:
+ *         description: Idempotency conflict, overpayment or accounting reconciliation required
+ *       503:
+ *         description: Transaction-capable MongoDB required or accounting unavailable
  *       500:
  *         $ref: '#/components/responses/ServerError'
  */
@@ -105,9 +121,12 @@ router.post('/create', authenticate, validate(createSchema), asyncHandler(async 
  *                 - type: object
  *                   properties:
  *                     data:
- *                       type: array
- *                       items:
- *                         $ref: '#/components/schemas/Payment'
+ *                       type: object
+ *                       properties:
+ *                         payments:
+ *                           type: array
+ *                           items:
+ *                             $ref: '#/components/schemas/Payment'
  *       401:
  *         $ref: '#/components/responses/UnauthorizedError'
  *       500:
@@ -152,7 +171,10 @@ router.get('/all', authenticate, asyncHandler(async (req, res) => {
  *                 - type: object
  *                   properties:
  *                     data:
- *                       $ref: '#/components/schemas/Payment'
+ *                       type: object
+ *                       properties:
+ *                         payment:
+ *                           $ref: '#/components/schemas/Payment'
  *       401:
  *         $ref: '#/components/responses/UnauthorizedError'
  *       404:
@@ -177,7 +199,7 @@ router.get('/:id', authenticate, validate(idParamSchema, 'params'), asyncHandler
  *     tags:
  *       - Payments
  *     summary: Update payment status
- *     description: Updates the status of an existing payment record.
+ *     description: Requires the current statusVersion as expectedVersion. Identical retries replay only while that operation remains the latest transition; stale versions return 409.
  *     security:
  *       - bearerAuth: []
  *     parameters:
@@ -190,6 +212,7 @@ router.get('/:id', authenticate, validate(idParamSchema, 'params'), asyncHandler
  *             $ref: '#/components/schemas/PaymentStatusUpdateRequest'
  *           example:
  *             status: completed
+ *             expectedVersion: 0
  *     responses:
  *       200:
  *         description: Payment status updated successfully
@@ -201,9 +224,12 @@ router.get('/:id', authenticate, validate(idParamSchema, 'params'), asyncHandler
  *                 - type: object
  *                   properties:
  *                     data:
- *                       $ref: '#/components/schemas/Payment'
+ *                       type: object
+ *                       properties:
+ *                         payment:
+ *                           $ref: '#/components/schemas/Payment'
  *       400:
- *         description: Status is required
+ *         description: Status and expectedVersion are required
  *         content:
  *           application/json:
  *             schema:
@@ -212,17 +238,16 @@ router.get('/:id', authenticate, validate(idParamSchema, 'params'), asyncHandler
  *         $ref: '#/components/responses/UnauthorizedError'
  *       404:
  *         $ref: '#/components/responses/NotFoundError'
+ *       409:
+ *         description: Stale status version, overpayment or accounting reconciliation required
+ *       503:
+ *         description: Transaction-capable MongoDB required or accounting unavailable
  *       500:
  *         $ref: '#/components/responses/ServerError'
  */
-router.put('/:id/status', authenticate, validate(idParamSchema, 'params'), asyncHandler(async (req, res) => {
-  const { status } = req.body;
-
-  if (!status) {
-    return sendError(res, 'Status is required', 400);
-  }
-
-  const result = await PaymentService.updateStatus(req.params.id, status, req.user._id);
+router.put('/:id/status', authenticate, validate(idParamSchema, 'params'), validate(updateStatusSchema), asyncHandler(async (req, res) => {
+  const { status, expectedVersion } = req.body;
+  const result = await PaymentService.updateStatus(req.params.id, status, req.user._id, expectedVersion);
 
   if (!result.success) {
     return sendError(res, result.message, result.statusCode, result.errors);
@@ -237,8 +262,8 @@ router.put('/:id/status', authenticate, validate(idParamSchema, 'params'), async
  *   post:
  *     tags:
  *       - Payments
- *     summary: Process payment via Stripe
- *     description: Charges the customer using the supplied Stripe payment method ID. Requires `STRIPE_SECRET_KEY` to be configured on the server.
+ *     summary: Provider processing is unavailable
+ *     description: An otherwise valid pending payment returns 503; no provider charge is made.
  *     security:
  *       - bearerAuth: []
  *     parameters:
@@ -253,17 +278,8 @@ router.put('/:id/status', authenticate, validate(idParamSchema, 'params'), async
  *             paymentMethodId: pm_1OqFCd2eZvKYlo2C4XXXXX
  *             type: card
  *     responses:
- *       200:
- *         description: Payment processed successfully
- *         content:
- *           application/json:
- *             schema:
- *               allOf:
- *                 - $ref: '#/components/schemas/SuccessResponse'
- *                 - type: object
- *                   properties:
- *                     data:
- *                       $ref: '#/components/schemas/Payment'
+ *       503:
+ *         description: Provider processing is unavailable
  *       400:
  *         $ref: '#/components/responses/ValidationError'
  *       401:

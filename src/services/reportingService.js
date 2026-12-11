@@ -2,7 +2,7 @@ const mongoose = require('mongoose');
 const { Invoice } = require('../../models/invoice');
 const { Payment } = require('../../models/payment');
 const { Customer } = require('../../models/customer');
-const { completedPaymentAmount, invoicePaymentTotal, outstanding } = require('../utils/paymentAccounting');
+const { assertReconciledPayments, completedPaymentAmount, invoicePaymentTotal, outstanding } = require('../utils/paymentAccounting');
 
 class ReportingService {
   static merchantId(id) {
@@ -36,11 +36,12 @@ class ReportingService {
   }
 
   static async invoiceAging(merchantId, { startDate, endDate }) {
-    ({ startDate, endDate } = this.boundedRange({ startDate, endDate }));
+    await assertReconciledPayments(merchantId);
+    if (startDate || endDate) ({ startDate, endDate } = this.boundedRange({ startDate, endDate }));
     return Invoice.aggregate([
       { $match: {
         merchant: this.merchantId(merchantId),
-        status: { $in: ['issued'] },
+        $or: [{ status: 'issued' }, { status: 'archived', archivedReversalOutstanding: true }],
         ...this.buildDateMatch(startDate, endDate),
       } },
       { $lookup: { from: 'payments', localField: '_id', foreignField: 'invoice', as: 'paymentRows' } },
@@ -66,6 +67,7 @@ class ReportingService {
   }
 
   static async revenueAnalytics(merchantId, { startDate, endDate }) {
+    await assertReconciledPayments(merchantId);
     ({ startDate, endDate } = this.boundedRange({ startDate, endDate }));
     return Payment.aggregate([
       { $match: { merchant: this.merchantId(merchantId), status: 'completed' } },
@@ -84,6 +86,7 @@ class ReportingService {
   }
 
   static async paymentAnalytics(merchantId, { startDate, endDate }) {
+    await assertReconciledPayments(merchantId);
     ({ startDate, endDate } = this.boundedRange({ startDate, endDate }));
     return Payment.aggregate([
       { $match: { merchant: this.merchantId(merchantId) } },
@@ -102,11 +105,15 @@ class ReportingService {
   }
 
   static async topCustomers(merchantId, { limit = 10, skip = 0, startDate, endDate }) {
+    await assertReconciledPayments(merchantId);
     ({ startDate, endDate } = this.boundedRange({ startDate, endDate }));
     return Invoice.aggregate([
       { $match: {
         merchant: this.merchantId(merchantId),
-        status: { $nin: ['void', 'archived'] },
+        $or: [
+          { status: { $nin: ['void', 'archived'] } },
+          { status: 'archived', archivedReversalOutstanding: true },
+        ],
         ...this.buildDateMatch(startDate, endDate),
       } },
       { $lookup: { from: 'payments', localField: '_id', foreignField: 'invoice', as: 'paymentRows' } },
@@ -116,7 +123,10 @@ class ReportingService {
         currency: { $first: '$currency' },
         total: { $sum: '$total' },
         collected: { $sum: '$collected' },
-        outstanding: { $sum: { $cond: [{ $eq: ['$status', 'issued'] }, outstanding(), { $toDecimal: '0' }] } },
+        outstanding: { $sum: { $cond: [
+          { $or: [{ $eq: ['$status', 'issued'] }, { $eq: ['$archivedReversalOutstanding', true] }] },
+          outstanding(), { $toDecimal: '0' },
+        ] } },
         invoiceCount: { $sum: 1 },
       } },
       { $sort: { currency: 1, total: -1 } },
@@ -131,6 +141,7 @@ class ReportingService {
   }
 
   static async monthlyTrends(merchantId, { startDate, endDate }) {
+    await assertReconciledPayments(merchantId);
     ({ startDate, endDate } = this.boundedRange({ startDate, endDate }));
     return Payment.aggregate([
       { $match: { merchant: this.merchantId(merchantId), status: 'completed' } },
@@ -149,9 +160,14 @@ class ReportingService {
   }
 
   static async outstandingBalances(merchantId, { startDate, endDate } = {}) {
-    ({ startDate, endDate } = this.boundedRange({ startDate, endDate }));
+    await assertReconciledPayments(merchantId);
+    if (startDate || endDate) ({ startDate, endDate } = this.boundedRange({ startDate, endDate }));
     return Invoice.aggregate([
-      { $match: { merchant: this.merchantId(merchantId), status: 'issued', ...this.buildDateMatch(startDate, endDate) } },
+      { $match: {
+        merchant: this.merchantId(merchantId),
+        $or: [{ status: 'issued' }, { status: 'archived', archivedReversalOutstanding: true }],
+        ...this.buildDateMatch(startDate, endDate),
+      } },
       { $lookup: { from: 'payments', localField: '_id', foreignField: 'invoice', as: 'paymentRows' } },
       { $addFields: { collected: invoicePaymentTotal() } },
       { $group: {

@@ -117,7 +117,7 @@ class PaymentService {
    * @param {string} merchantId - Merchant ID
    * @returns {Promise<Object>} Update result
    */
-  static async updateStatus(paymentId, status, merchantId) {
+  static async updateStatus(paymentId, status, merchantId, expectedVersion) {
     try {
       Logger.info('Payment status update attempt', { paymentId, merchantId, status });
 
@@ -126,8 +126,11 @@ class PaymentService {
       if (!validStatuses.includes(status)) {
         return createErrorResponse('Invalid payment status', 400);
       }
+      if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 0) {
+        return createErrorResponse('A valid expectedVersion is required', 400, { code: 'INVALID_STATUS_VERSION' });
+      }
 
-      const updatedPayment = await PaymentSettlementService.updateStatus(paymentId, status, merchantId);
+      const updatedPayment = await PaymentSettlementService.updateStatus(paymentId, status, merchantId, expectedVersion);
 
       await AuditService.log({
         actorId: merchantId,
@@ -216,6 +219,9 @@ class PaymentService {
 
     } catch (error) {
       Logger.error('Get payment statistics failed', { error: error.message, merchantId });
+      if (error.code === 'ACCOUNTING_RECONCILIATION_REQUIRED') {
+        return createErrorResponse(error.message, 409, { code: error.code });
+      }
       return createErrorResponse('Failed to retrieve statistics', 500);
     }
   }
