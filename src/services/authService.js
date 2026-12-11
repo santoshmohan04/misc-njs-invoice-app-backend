@@ -3,6 +3,8 @@ const refreshTokenRepository = require('../repositories/refreshTokenRepository')
 const {
   generateAccessToken,
   generateRefreshToken,
+  hashPassword,
+  comparePassword,
   createErrorResponse,
   createSuccessResponse
 } = require('../utils/authUtils');
@@ -33,8 +35,8 @@ class AuthService {
       const user = await userRepository.create(userData);
 
       // Generate tokens
-      const accessToken = generateAccessToken({ _id: user._id });
-      const refreshToken = generateRefreshToken({ _id: user._id, jti: randomUUID() });
+      const accessToken = generateAccessToken({ _id: user._id, tokenVersion: user.tokenVersion || 0 });
+      const refreshToken = generateRefreshToken({ _id: user._id, tokenVersion: user.tokenVersion || 0, jti: randomUUID() });
       const refreshExpiry = new Date(Date.now() + config.jwt.refreshExpirationMs);
       const sessionMeta = req
         ? {
@@ -96,8 +98,8 @@ class AuthService {
       const user = await userRepository.findByCredentials(email, password);
 
       // Generate new tokens
-      const accessToken = generateAccessToken({ _id: user._id });
-      const refreshToken = generateRefreshToken({ _id: user._id, jti: randomUUID() });
+      const accessToken = generateAccessToken({ _id: user._id, tokenVersion: user.tokenVersion || 0 });
+      const refreshToken = generateRefreshToken({ _id: user._id, tokenVersion: user.tokenVersion || 0, jti: randomUUID() });
       const refreshExpiry = new Date(Date.now() + config.jwt.refreshExpirationMs);
       const sessionMeta = req
         ? {
@@ -162,7 +164,7 @@ class AuthService {
       }
       if (tokenDoc.expiresAt <= new Date()) return createErrorResponse('Invalid refresh token', 401);
       const user = await userRepository.findById(decoded._id);
-      if (!user) return createErrorResponse('Invalid refresh token', 401);
+      if (!user || (decoded.tokenVersion || 0) !== (user.tokenVersion || 0)) return createErrorResponse('Invalid refresh token', 401);
 
       const incomingFingerprint = req ? SessionService.createFingerprint(req) : null;
       if (incomingFingerprint && tokenDoc.fingerprint && incomingFingerprint !== tokenDoc.fingerprint) {
@@ -177,7 +179,7 @@ class AuthService {
         return createErrorResponse('Invalid refresh token', 401);
       }
 
-      const nextRefreshToken = generateRefreshToken({ _id: user._id, jti: randomUUID() });
+      const nextRefreshToken = generateRefreshToken({ _id: user._id, tokenVersion: user.tokenVersion || 0, jti: randomUUID() });
       const nextTokenHash = hashToken(nextRefreshToken);
       const familyId = tokenDoc.familyId || randomUUID();
       const refreshExpiry = new Date(Date.now() + config.jwt.refreshExpirationMs);
@@ -201,7 +203,7 @@ class AuthService {
         return createErrorResponse('Refresh token reuse detected; sign in again', 401, { code: 'REFRESH_TOKEN_REUSE' });
       }
 
-      const newAccessToken = generateAccessToken({ _id: user._id });
+      const newAccessToken = generateAccessToken({ _id: user._id, tokenVersion: user.tokenVersion || 0 });
       await userRepository.addToken(user._id, 'auth', newAccessToken);
       await userRepository.removeToken(user._id, refreshToken);
 
@@ -226,6 +228,30 @@ class AuthService {
       Logger.error('Token refresh failed', { error: error.message });
       return createErrorResponse('Invalid refresh token', 401);
     }
+  }
+
+  static async changePassword(user, email, currentPassword, newPassword) {
+    if (user.email !== email || !(await comparePassword(currentPassword, user.password))) {
+      return createErrorResponse('Invalid email or current password', 400);
+    }
+    if (await comparePassword(newPassword, user.password)) {
+      return createErrorResponse('New password must differ from the current password', 400);
+    }
+
+    const newHash = await hashPassword(newPassword);
+    const updated = await userRepository.changePassword(user._id, user.password, newHash);
+    if (!updated) {
+      return createErrorResponse('Password has changed; sign in again', 401);
+    }
+    await refreshTokenRepository.revokeByUser(user._id, { reason: 'password-change' });
+    await AuditService.log({
+      actorId: user._id,
+      action: 'auth.password_change',
+      entityType: 'user',
+      entityId: user._id.toString(),
+      metadata: {},
+    });
+    return createSuccessResponse(null, 'Password changed successfully');
   }
 
   /**

@@ -62,6 +62,8 @@ The client changes reported above align with these backend source routes and rul
 - Clear local credentials and return to sign-in on confirmed invalid, expired, or reused refresh credentials. Continue preserving the session on transient network failures.
 - Keep sending the current refresh token on logout; clear local credentials whether or not the network request succeeds.
 - Add password reset and email verification UI using the deployed routes; verification is informative and does not gate login in this release.
+- For forgot password, submit the email to `POST /api/user/password-reset/request` and always show a generic instructions message. Handle the configured HTTPS universal link `/password-reset?token=...`, capture and remove the token from the URL without logging it, and submit `{ token, password, confirmPassword }` to `POST /api/user/password-reset/confirm`. Validate 8 characters minimum and 72 UTF-8 bytes maximum; show invalid/expired-link and rate-limit errors. On success, clear stored credentials and return to sign-in. The backend validates the token during confirmation; there is no separate verification call. The client repository is not part of this checkout.
+- After deployment, add a change-password screen that sends the signed-in account's email, current password, new password, and confirmation to `PATCH /api/user/change-password`. The new password must be 8 characters or longer and at most 72 UTF-8 bytes. On success, clear stored credentials and return to sign-in; all sessions are invalidated. For forgotten passwords, use the email reset flow instead.
 
 ### 2. Invoice create/edit and export
 

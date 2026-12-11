@@ -1,7 +1,9 @@
 const { randomBytes, createHash } = require('crypto');
 const { AuthActionToken } = require('../../models/authActionToken');
 const { User } = require('../../models/user');
+const userRepository = require('../repositories/userRepository');
 const refreshTokenRepository = require('../repositories/refreshTokenRepository');
+const { hashPassword } = require('../utils/authUtils');
 const config = require('../config/config');
 const AuditService = require('./auditService');
 const Logger = require('../utils/logger');
@@ -14,7 +16,13 @@ class AuthActionService {
     await AuthActionToken.updateMany({ userId: user._id, purpose, usedAt: null }, { $set: { usedAt: new Date() } });
     const token = randomBytes(32).toString('base64url');
     const expiresAt = new Date(Date.now() + (purpose === 'password_reset' ? 30 : 24 * 60) * 60 * 1000);
-    await AuthActionToken.create({ userId: user._id, purpose, tokenHash: hash(token), expiresAt });
+    await AuthActionToken.create({
+      userId: user._id,
+      purpose,
+      tokenHash: hash(token),
+      expiresAt,
+      ...(purpose === 'password_reset' ? { tokenVersion: user.tokenVersion || 0 } : {}),
+    });
     const origin = String(config.security.frontendUrl).replace(/\/$/, '');
     const route = purpose === 'password_reset' ? 'password-reset' : 'verify-email';
     const link = `${origin}/${route}?token=${encodeURIComponent(token)}`;
@@ -55,9 +63,12 @@ class AuthActionService {
     if (!action) return { success: false, message: 'Reset token is invalid or expired', statusCode: 400, errors: { code: 'AUTH_ACTION_TOKEN_INVALID' } };
     const user = await User.findById(action.userId);
     if (!user) return { success: false, message: 'Reset token is invalid or expired', statusCode: 400, errors: { code: 'AUTH_ACTION_TOKEN_INVALID' } };
-    user.password = password;
-    user.tokens = [];
-    await user.save();
+    const staleToken = action.tokenVersion != null
+      ? action.tokenVersion !== (user.tokenVersion || 0)
+      : user.passwordChangedAt && (!action.createdAt || action.createdAt <= user.passwordChangedAt);
+    if (staleToken) return { success: false, message: 'Reset token is invalid or expired', statusCode: 400, errors: { code: 'AUTH_ACTION_TOKEN_INVALID' } };
+    const updated = await userRepository.changePassword(user._id, user.password, await hashPassword(password));
+    if (!updated) return { success: false, message: 'Password has changed; request a new reset link', statusCode: 400 };
     await refreshTokenRepository.revokeByUser(user._id, { reason: 'password-reset' });
     await AuditService.logDurably({ actorId: user._id, action: 'auth.password_reset.completed', entityType: 'user', entityId: user._id.toString(), metadata: {} });
     return { success: true, message: 'Password reset successfully', data: null };

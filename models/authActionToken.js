@@ -5,6 +5,7 @@ const AuthActionTokenSchema = new Schema({
   userId: { type: Schema.Types.ObjectId, required: true, ref: 'User', index: true },
   purpose: { type: String, required: true, enum: ['password_reset', 'email_verification'] },
   tokenHash: { type: String, required: true, unique: true, select: false },
+  tokenVersion: { type: Number },
   expiresAt: { type: Date, required: true },
   usedAt: { type: Date, default: null },
 }, { timestamps: true });

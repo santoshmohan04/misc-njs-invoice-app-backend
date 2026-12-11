@@ -20,7 +20,7 @@ const { extractRefreshToken } = require('../utils/authUtils');
 
 // Validation schemas
 const {
-  registerSchema, loginSchema, editSchema,
+  registerSchema, loginSchema, editSchema, changePasswordSchema,
   emailActionRequestSchema, passwordResetSchema, emailVerificationSchema,
 } = require('../validations/userValidations');
 
@@ -299,11 +299,54 @@ router.post('/refresh', refreshRateLimiter, asyncHandler(async (req, res) => {
 
 /**
  * @swagger
+ * /api/user/change-password:
+ *   patch:
+ *     tags: [Authentication]
+ *     summary: Change the authenticated user's password
+ *     description: Requires the account email and current password. All sessions must sign in again after success.
+ *     security: [{ bearerAuth: [] }]
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [email, currentPassword, newPassword, confirmPassword]
+ *             properties:
+ *               email: { type: string, format: email }
+ *               currentPassword: { type: string, format: password }
+ *               newPassword: { type: string, format: password, minLength: 8, description: Maximum 72 UTF-8 bytes }
+ *               confirmPassword: { type: string, format: password }
+ *     responses:
+ *       200: { description: Password changed; sessions invalidated }
+ *       400: { description: Invalid input, credentials, or reused password }
+ *       401: { description: Authentication required or session expired }
+ *       429: { description: Too many attempts }
+ */
+router.patch('/change-password', authenticate, loginRateLimiter, validate(changePasswordSchema), asyncHandler(async (req, res) => {
+  const { email, currentPassword, newPassword } = req.body;
+  const result = await AuthService.changePassword(req.user, email, currentPassword, newPassword);
+  if (!result.success) {
+    return sendError(res, result.message, result.statusCode, result.errors);
+  }
+  const cookieOptions = {
+    httpOnly: true,
+    secure: config.auth.cookies.secure,
+    sameSite: config.auth.cookies.sameSite,
+    domain: config.auth.cookies.domain,
+  };
+  res.clearCookie('accessToken', cookieOptions);
+  res.clearCookie('refreshToken', cookieOptions);
+  return sendSuccess(res, result.data, result.message);
+}));
+
+/**
+ * @swagger
  * /api/user/password-reset/request:
  *   post:
  *     tags: [Authentication]
  *     summary: Request password reset instructions
- *     description: Always returns a generic response to avoid account discovery.
+ *     description: Returns a generic response whether the account exists or delivery fails. The email link expires after 30 minutes.
  *     security: []
  *     requestBody:
  *       required: true
@@ -326,6 +369,7 @@ router.post('/password-reset/request', recoveryRateLimiter, validate(emailAction
  *   post:
  *     tags: [Authentication]
  *     summary: Confirm password reset with a one-time token
+ *     description: Does not require authentication. The token is validated and consumed here; on success all sessions are invalidated.
  *     security: []
  *     requestBody:
  *       required: true
@@ -335,6 +379,7 @@ router.post('/password-reset/request', recoveryRateLimiter, validate(emailAction
  *     responses:
  *       200: { description: Password updated and sessions revoked }
  *       400: { description: Invalid or expired token }
+ *       429: { description: Too many recovery attempts }
  */
 router.post('/password-reset/confirm', recoveryRateLimiter, validate(passwordResetSchema), asyncHandler(async (req, res) => {
   const result = await AuthActionService.confirmPasswordReset(req.body.token, req.body.password, req);
