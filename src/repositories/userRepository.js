@@ -53,7 +53,7 @@ class UserRepository extends BaseRepository {
         "tokens.access": "auth",
       });
 
-      if (!user) {
+      if (!user || (decoded.tokenVersion || 0) !== (user.tokenVersion || 0)) {
         throw new Error('User not found');
       }
 
@@ -87,7 +87,7 @@ class UserRepository extends BaseRepository {
 
       const user = await this.findOne({ _id: decoded._id });
 
-      if (!user) {
+      if (!user || (decoded.tokenVersion || 0) !== (user.tokenVersion || 0)) {
         throw new Error('User not found');
       }
 
@@ -106,6 +106,14 @@ class UserRepository extends BaseRepository {
    */
   async updateProfile(userId, updateData) {
     return await this.updateById(userId, { $set: updateData }, { new: true, runValidators: true });
+  }
+
+  async changePassword(userId, oldHash, newHash) {
+    return this.model.findOneAndUpdate(
+      { _id: userId, password: oldHash },
+      { $set: { password: newHash, tokens: [], passwordChangedAt: new Date() }, $inc: { tokenVersion: 1 } },
+      { new: true }
+    );
   }
 
   /**

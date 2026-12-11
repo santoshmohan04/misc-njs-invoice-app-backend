@@ -61,6 +61,7 @@ Returns server health status and basic information.
 - `POST /user/register` - Register new user
 - `POST /user/login` - User login
 - `POST /user/refresh` - Refresh access token
+- `PATCH /user/change-password` - Change the signed-in user's password
 - `POST /user/password-reset/request` - Request password reset instructions (generic response)
 - `POST /user/password-reset/confirm` - Set a new password with a one-time token
 - `POST /user/email-verification/request` - Send email verification link
@@ -70,6 +71,46 @@ Returns server health status and basic information.
 - `DELETE /user/logout-all` - Logout all sessions
 - `GET /user/user` - Get user profile
 - `POST /user/verify` - Verify token
+
+`PATCH /api/user/change-password` requires an access token and JSON body
+`{"email":"user@example.com","currentPassword":"...","newPassword":"...","confirmPassword":"..."}`.
+The email must match the authenticated account. The new password must be at least
+8 characters and no more than 72 UTF-8 bytes, must match the confirmation, and
+must not match the current password. A successful response invalidates all access
+and refresh sessions; clients should clear stored credentials and request sign-in.
+This works for existing accounts with bcrypt passwords. For a forgotten password,
+use the email-based reset endpoints instead; email alone cannot authorize a change.
+If a server error occurs, the password may already have changed; sign in with the
+new password before retrying. Deploy the session-version checks to every backend
+instance before enabling the endpoint.
+
+### Forgot password
+
+1. Send `POST /api/user/password-reset/request` with `{"email":"user@example.com"}`.
+   The `200` response is generic for existing and non-existing accounts and even
+   for delivery failures; it does not confirm that an email was sent.
+2. The email links to `FRONTEND_URL/password-reset?token=...`. The link expires
+   after 30 minutes; requesting another link invalidates links already issued. A
+   password change invalidates any remaining reset links. Configure
+   `FRONTEND_URL` to a trusted HTTPS frontend/universal-link origin and configure
+   `EMAIL_SERVICE`, `EMAIL_USER`, `EMAIL_PASS`, and `EMAIL_FROM` for delivery.
+3. Send `POST /api/user/password-reset/confirm` with
+   `{"token":"...","password":"...","confirmPassword":"..."}`. No access token
+   or current password is needed. The password must have at least 8 characters and
+   at most 72 UTF-8 bytes. `confirmPassword` is optional for existing clients but
+   must match when supplied. Token validation and consumption happen in this
+   request; there is no separate token-verification endpoint.
+4. On success, clear local credentials and sign in with the new password. All
+   existing access and refresh sessions are invalidated. An invalid, expired,
+   already used, or superseded link returns `400`; request another link. Both
+   recovery endpoints share an IP-based limit of five requests per hour and
+   return `429` when exceeded.
+
+Do not log, persist in analytics, or expose reset links or passwords. Remove the
+token from the client URL after capturing it and avoid third-party content on the
+reset screen. If a server error occurs after submitting a reset, the token may
+already be consumed and the password may already have changed: try signing in
+with the new password, or request another link.
 
 ### Customers
 - `POST /customer/create` - Create customer

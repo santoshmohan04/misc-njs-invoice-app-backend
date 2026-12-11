@@ -17,10 +17,18 @@ const loginSchema = Joi.object({
   password: Joi.string().min(1).max(128).required(),
 });
 
+const changePasswordSchema = Joi.object({
+  email: Joi.string().trim().lowercase().email().required(),
+  currentPassword: Joi.string().min(1).max(128).required(),
+  newPassword: Joi.string().min(8).max(72, 'utf8').required(),
+  confirmPassword: Joi.string().valid(Joi.ref('newPassword')).required(),
+}).unknown(false);
+
 const emailActionRequestSchema = Joi.object({ email: Joi.string().trim().lowercase().email().required() }).unknown(false);
 const passwordResetSchema = Joi.object({
   token: Joi.string().min(32).max(256).required(),
-  password: Joi.string().min(8).max(128).required(),
+  password: Joi.string().min(8).max(72, 'utf8').required(),
+  confirmPassword: Joi.string().valid(Joi.ref('password')).optional(),
 }).unknown(false);
 const emailVerificationSchema = Joi.object({ token: Joi.string().min(32).max(256).required() }).unknown(false);
 
@@ -35,6 +43,7 @@ const editSchema = Joi.object({
 module.exports = {
   registerSchema,
   loginSchema,
+  changePasswordSchema,
   editSchema,
   emailActionRequestSchema,
   passwordResetSchema,

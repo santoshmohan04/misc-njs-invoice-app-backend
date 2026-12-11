@@ -113,7 +113,11 @@ const components = {
     },
     PasswordResetConfirm: {
       type: 'object', required: ['token', 'password'], additionalProperties: false,
-      properties: { token: { type: 'string' }, password: { type: 'string', minLength: 8, maxLength: 128 } },
+      properties: {
+        token: { type: 'string', minLength: 32, maxLength: 256 },
+        password: { type: 'string', format: 'password', minLength: 8, description: 'Maximum 72 UTF-8 bytes' },
+        confirmPassword: { type: 'string', format: 'password', description: 'Optional; must match password when supplied' },
+      },
     },
     OneTimeTokenRequest: {
       type: 'object', required: ['token'], additionalProperties: false,

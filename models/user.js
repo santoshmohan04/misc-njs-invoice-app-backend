@@ -54,6 +54,8 @@ const UserSchema = new Schema({
         required: true,
     },
     emailVerified: { type: Boolean, default: false },
+    tokenVersion: { type: Number, default: 0 },
+    passwordChangedAt: { type: Date, default: null },
     tokens: [{
         access: {
             type: String,
@@ -134,7 +136,7 @@ UserSchema.methods.toJSON = function () {
 // Instance method to generate access token
 UserSchema.methods.generateAuthToken = async function () {
     const user = this;
-    const accessToken = generateAccessToken({ _id: user._id });
+    const accessToken = generateAccessToken({ _id: user._id, tokenVersion: user.tokenVersion || 0 });
 
     // Remove existing auth tokens to prevent duplicates
     user.tokens = user.tokens.filter(token => token.access !== 'auth');
@@ -152,7 +154,7 @@ UserSchema.methods.generateAuthToken = async function () {
 // Instance method to generate refresh token
 UserSchema.methods.generateRefreshToken = async function () {
     const user = this;
-    const refreshToken = generateRefreshToken({ _id: user._id, jti: randomUUID() });
+    const refreshToken = generateRefreshToken({ _id: user._id, tokenVersion: user.tokenVersion || 0, jti: randomUUID() });
     const expiresAt = new Date(Date.now() + this.getRefreshTokenExpirationMs());
 
     // Remove existing refresh tokens
@@ -280,7 +282,7 @@ UserSchema.statics.findUserByToken = async function (token) {
             "tokens.access": "auth",
         });
 
-        if (!user) {
+        if (!user || (decoded.tokenVersion || 0) !== (user.tokenVersion || 0)) {
             throw new Error('User not found');
         }
 
@@ -308,7 +310,7 @@ UserSchema.statics.findUserByRefreshToken = async function (refreshToken) {
             "tokens.access": "refresh",
         });
 
-        if (!user) {
+        if (!user || (decoded.tokenVersion || 0) !== (user.tokenVersion || 0)) {
             throw new Error('User not found');
         }
 
