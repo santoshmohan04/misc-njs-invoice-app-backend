@@ -9,10 +9,20 @@ const { Item } = require('../../models/item');
 const { User } = require('../../models/user');
 const { createSuccessResponse, createErrorResponse } = require('../helpers/responseHelper');
 const Logger = require('../utils/logger');
+const { createPaginationMetadata } = require('../validations/listValidations');
+const { MAX_INVOICE_SKIP, MAX_INVOICE_PAGE } = require('../validations/invoiceValidations');
 const storage = require('../config/storage');
 const AuditService = require('./auditService');
 const IdempotencyService = require('./idempotencyService');
-const { calculateInvoice, toDecimal128, formatCurrency } = require('../utils/money');
+const { invoiceReferencesAreAccessible } = require('../utils/invoiceSnapshot');
+const {
+  calculateInvoice,
+  toDecimal128,
+  formatCurrency,
+  toMinorUnits,
+  fromMinorUnits,
+  getCurrencyPrecision,
+} = require('../utils/money');
 
 class InvoiceService {
   /**
@@ -39,49 +49,146 @@ class InvoiceService {
         }
       }
 
+      const existingInvoice = invoiceId
+        ? await invoiceRepository.findByIdAndMerchant(invoiceId, merchantId)
+        : null;
+      if (invoiceId && !existingInvoice) return createErrorResponse('Invoice not found', 404);
+      if (existingInvoice && (existingInvoice.status !== 'draft' || existingInvoice.issuedSnapshot)) {
+        return createErrorResponse('Issued invoices cannot be edited', 409);
+      }
+      if (existingInvoice && String(existingInvoice.customer) !== String(invoiceData.customer)) {
+        return createErrorResponse('Customer cannot be changed on an existing invoice', 400);
+      }
+
       const [customer, merchant] = await Promise.all([
         customerRepository.findOne({ _id: invoiceData.customer, merchant: merchantId }),
-        User.findById(merchantId).select('base_currency'),
+        User.findById(merchantId).select('base_currency name company email phone address'),
       ]);
       if (!customer) {
         return createErrorResponse('Customer not found', 404);
       }
       if (!merchant) return createErrorResponse('Merchant not found', 404);
 
-      const itemIds = [...new Set((invoiceData.items || []).map((line) => String(line.item)))];
-      const ownedItems = await Item.find({
+      const savedLines = existingInvoice?.items || [];
+      const savedSnapshot = existingInvoice?.snapshot;
+      if (existingInvoice && invoiceData.items.some((line) => {
+        if (line.lineId || line.clientLineKey) return false;
+        const savedCount = savedLines.filter((saved) => String(saved.item) === String(line.item)).length;
+        const requestedCount = invoiceData.items.filter((requested) => String(requested.item) === String(line.item)).length;
+        return savedCount > 1 || (savedCount > 0 && requestedCount > 1);
+      })) {
+        return createErrorResponse('Duplicate invoice items require line identifiers; reload the invoice and retry', 409, { code: 'AMBIGUOUS_INVOICE_LINES' });
+      }
+      const usedLines = new Set();
+      const usedKeys = new Set();
+      const requestedLines = invoiceData.items.map((line) => {
+        if (line.clientLineKey && usedKeys.has(line.clientLineKey)) throw new Error('Duplicate invoice line key');
+        if (line.clientLineKey) usedKeys.add(line.clientLineKey);
+        let index = -1;
+        if (line.lineId) {
+          index = savedLines.findIndex((saved) => String(saved._id) === line.lineId);
+          if (index < 0) throw new Error('Invoice line was not found');
+        } else if (line.clientLineKey) {
+          index = savedLines.findIndex((saved) => saved.clientLineKey === line.clientLineKey);
+        } else if (existingInvoice) {
+          index = savedLines.findIndex((saved, i) => !usedLines.has(i) && String(saved.item) === String(line.item));
+        }
+        if (index >= 0) {
+          if (usedLines.has(index) || String(savedLines[index].item) !== String(line.item)) {
+            throw new Error('Invoice line does not match the saved item');
+          }
+          if (line.lineId && line.clientLineKey && savedLines[index].clientLineKey !== line.clientLineKey) {
+            throw new Error('Invoice line key does not match the saved line');
+          }
+          usedLines.add(index);
+        }
+        return { ...line, savedIndex: index };
+      });
+      if (!existingInvoice && requestedLines.some((line) => line.lineId)) {
+        return createErrorResponse('Saved line IDs cannot be used when creating an invoice', 400);
+      }
+      const savedItemIds = [...new Set(requestedLines
+        .filter((line) => line.savedIndex >= 0)
+        .map((line) => String(line.item)))];
+      const referencedItems = savedItemIds.length
+        ? await Item.find({ _id: { $in: savedItemIds } }).select('_id merchant')
+        : [];
+      if (referencedItems.some((item) => String(item.merchant) !== String(merchantId))) {
+        return createErrorResponse('One or more items were not found', 404);
+      }
+      const itemIds = [...new Set(requestedLines.filter((line) => line.savedIndex < 0).map((line) => String(line.item)))];
+      const ownedItems = itemIds.length ? await Item.find({
         _id: { $in: itemIds },
         merchant: merchantId,
-      }).select('_id name description price taxRateBps');
+      }).select('_id name description price taxRateBps') : [];
       if (ownedItems.length !== itemIds.length) {
         return createErrorResponse('One or more items were not found', 404);
       }
 
       const itemsById = new Map(ownedItems.map((item) => [String(item._id), item]));
-      const lines = invoiceData.items.map((line) => ({
-        item: itemsById.get(String(line.item)),
-        quantity: line.quantity,
-      }));
-      const currency = String(merchant.base_currency || '').trim().toUpperCase();
+      const currency = existingInvoice ? existingInvoice.currency : String(merchant.base_currency || '').trim().toUpperCase();
+      if (existingInvoice && itemIds.length && currency !== String(merchant.base_currency || '').trim().toUpperCase()) {
+        return createErrorResponse('New items cannot be added when the business currency differs from the draft currency', 409, { code: 'DRAFT_CURRENCY_MISMATCH' });
+      }
+      if (existingInvoice && existingInvoice.currencyPrecision !== getCurrencyPrecision(currency)) {
+        return createErrorResponse('Draft currency precision is no longer supported', 409, { code: 'DRAFT_PRECISION_MISMATCH' });
+      }
+      const lines = requestedLines.map((line) => {
+        if (line.savedIndex < 0) return { item: itemsById.get(String(line.item)), quantity: line.quantity };
+        const saved = savedLines[line.savedIndex];
+        const historical = savedSnapshot?.items?.[line.savedIndex];
+        if (historical && String(historical.itemId) !== String(saved.item)) {
+          throw new Error('Saved invoice line snapshot does not match the item');
+        }
+        const price = historical?.unitPrice ?? saved.unitPrice;
+        const taxRateBps = historical?.taxRateBps ?? saved.taxRateBps;
+        if (price == null || taxRateBps == null) throw new Error('Saved invoice line amounts are incomplete');
+        return {
+          item: { _id: saved.item, name: historical?.name || 'Item', description: historical?.description ?? saved.descriptionSnapshot ?? '', price, taxRateBps },
+          quantity: line.quantity,
+        };
+      });
       const accounting = calculateInvoice({ lines, discount: invoiceData.discount || '0', currency });
+      const amounts = ['subtotal', 'discount', 'taxableAmount', 'taxAmount', 'total'];
+      const totals = ['subtotal', 'discount', 'taxableSubtotal', 'tax', 'total'];
+      if (savedSnapshot && savedSnapshot.currency === currency
+        && savedSnapshot.currencyPrecision === accounting.currencyPrecision
+        && Array.isArray(savedSnapshot.items) && savedSnapshot.items.length === requestedLines.length
+        && requestedLines.every((line) => line.savedIndex >= 0
+          && line.quantity === savedSnapshot.items[line.savedIndex]?.quantity
+          && amounts.every((field) => typeof savedSnapshot.items[line.savedIndex][field] === 'string'))
+        && savedSnapshot.totals && totals.every((field) => typeof savedSnapshot.totals[field] === 'string')
+        && toMinorUnits(savedSnapshot.totals.discount, accounting.currencyPrecision) === accounting.discountMinor) {
+        accounting.lines = requestedLines.map((line) => savedSnapshot.items[line.savedIndex]);
+        accounting.totals = savedSnapshot.totals;
+      }
       const snapshot = {
         version: 1,
         invoiceNumber: null,
         currency: accounting.currency,
         currencyPrecision: accounting.currencyPrecision,
+        merchant: {
+          name: merchant.name || '',
+          company: merchant.company || '',
+          email: merchant.email || '',
+          phone: merchant.phone || '',
+          address: merchant.address || '',
+        },
         customer: {
           id: String(customer._id),
           name: customer.name,
           company: customer.company || '',
           email: customer.email,
           phone: customer.phone,
-          addresses: customer.addresses || [],
+          addresses: [...(customer.addresses || [])],
         },
         items: accounting.lines,
         totals: accounting.totals,
       };
-      const persistedItems = accounting.lines.map((line) => ({
-        item: itemsById.get(line.itemId)._id,
+      const persistedItems = accounting.lines.map((line, index) => ({
+        ...(requestedLines[index].savedIndex >= 0 ? { _id: savedLines[requestedLines[index].savedIndex]._id } : {}),
+        clientLineKey: requestedLines[index].clientLineKey || (requestedLines[index].savedIndex >= 0 ? savedLines[requestedLines[index].savedIndex].clientLineKey : undefined),
+        item: line.itemId,
         quantity: line.quantity,
         unitPrice: toDecimal128(line.unitPrice),
         subtotal: toDecimal128(line.subtotal),
@@ -108,22 +215,14 @@ class InvoiceService {
       let invoice;
       let action;
       if (invoiceId) {
-        const existingInvoice = await invoiceRepository.findByIdAndMerchant(invoiceId, merchantId);
-        if (!existingInvoice) {
-          return createErrorResponse('Invoice not found', 404);
-        }
-        if (existingInvoice.status !== 'draft' || existingInvoice.issuedSnapshot) {
-          return createErrorResponse('Issued invoices cannot be edited', 409);
-        }
-        if (String(existingInvoice.customer) !== String(invoiceData.customer)) {
-          return createErrorResponse('Customer cannot be changed on an existing invoice', 400);
-        }
-
         snapshot.invoiceNumber = existingInvoice.number;
         invoice = await invoiceRepository.updateForMerchant(invoiceId, merchantId, {
           ...calculatedFields,
           snapshot: { ...snapshot },
-        });
+        }, existingInvoice.snapshot);
+        if (!invoice) {
+          return createErrorResponse('Invoice changed; reload and retry', 409, { code: 'INVOICE_UPDATE_CONFLICT' });
+        }
         action = 'invoice.update';
       } else {
         // The counter is atomic per merchant. Unique-index collisions with
@@ -218,7 +317,13 @@ class InvoiceService {
       }));
       return createSuccessResponse({
         invoices,
-        pagination: { limit: filters.limit, skip: filters.skip, total: result.total, hasMore: result.hasMore },
+        pagination: createPaginationMetadata({
+          ...filters,
+          total: result.total,
+          maxNextSkip: filters.usesPage === false
+            ? MAX_INVOICE_SKIP
+            : Math.min(MAX_INVOICE_SKIP, (MAX_INVOICE_PAGE - 1) * filters.limit),
+        }),
       }, 'Invoices retrieved successfully');
 
     } catch (error) {
@@ -230,11 +335,7 @@ class InvoiceService {
   static async getById(invoiceId, merchantId) {
     try {
       const invoice = await invoiceRepository.findDetailForMerchant(invoiceId, merchantId);
-      if (!invoice) return createErrorResponse('Invoice not found', 404, { code: 'INVOICE_NOT_FOUND' });
-      if (invoice.customer && String(invoice.customer.merchant) !== String(merchantId)) {
-        return createErrorResponse('Invoice not found', 404, { code: 'INVOICE_NOT_FOUND' });
-      }
-      if (invoice.items.some((line) => !line.item || String(line.item.merchant) !== String(merchantId))) {
+      if (!invoiceReferencesAreAccessible(invoice, merchantId)) {
         return createErrorResponse('Invoice not found', 404, { code: 'INVOICE_NOT_FOUND' });
       }
       return createSuccessResponse({ invoice: invoice.toJSON() }, 'Invoice retrieved successfully');
@@ -333,8 +434,9 @@ class InvoiceService {
 
       const precision = snapshot.currencyPrecision;
       const money = (value) => formatCurrency(value, snapshot.currency, precision);
-      document.fontSize(20).text(user.company || user.name, { continued: false });
-      document.fontSize(10).text(user.address || '').text(user.phone || '').text(user.email || '');
+      const merchant = snapshot.merchant;
+      document.fontSize(20).text(merchant?.company || merchant?.name || 'Business details unavailable (legacy invoice)', { continued: false });
+      document.fontSize(10).text(merchant?.address || '').text(merchant?.phone || '').text(merchant?.email || '');
       document.moveDown();
       document.fontSize(18).text(`Invoice ${snapshot.invoiceNumber || invoice.number}`);
       document.fontSize(10)
@@ -346,24 +448,26 @@ class InvoiceService {
       document.fontSize(10)
         .text(snapshot.customer.name)
         .text(snapshot.customer.company || '')
-        .text(snapshot.customer.email)
+        .text(snapshot.customer.email || '')
         .text((snapshot.customer.addresses || []).join(', '));
       document.moveDown();
-      document.fontSize(10).text('Item', 48, document.y, { width: 215, continued: false });
+      document.fontSize(10).text('Item', 48, document.y, { width: 175, continued: false });
       const headingY = document.y - 12;
-      document.text('Qty', 265, headingY, { width: 40, align: 'right' });
-      document.text('Unit price', 310, headingY, { width: 75, align: 'right' });
-      document.text('Tax', 390, headingY, { width: 55, align: 'right' });
-      document.text('Total', 450, headingY, { width: 95, align: 'right' });
+      document.text('Qty', 225, headingY, { width: 30, align: 'right' });
+      document.text('Unit price', 258, headingY, { width: 65, align: 'right' });
+      document.text('Discount', 326, headingY, { width: 65, align: 'right' });
+      document.text('Tax', 394, headingY, { width: 65, align: 'right' });
+      document.text('Total', 462, headingY, { width: 83, align: 'right' });
       document.moveDown(0.5);
       for (const line of snapshot.items) {
         if (document.y > 700) document.addPage();
         const rowY = document.y;
-        document.text(`${line.name}${line.description ? ` - ${line.description}` : ''}`, 48, rowY, { width: 210 });
-        document.text(String(line.quantity), 265, rowY, { width: 40, align: 'right' });
-        document.text(money(line.unitPrice), 310, rowY, { width: 75, align: 'right' });
-        document.text(money(line.taxAmount), 390, rowY, { width: 55, align: 'right' });
-        document.text(money(line.total), 450, rowY, { width: 95, align: 'right' });
+        document.text(`${line.name}${line.description ? ` - ${line.description}` : ''}`, 48, rowY, { width: 172 });
+        document.text(String(line.quantity), 225, rowY, { width: 30, align: 'right' });
+        document.text(money(line.unitPrice), 258, rowY, { width: 65, align: 'right' });
+        document.text(money(line.discount), 326, rowY, { width: 65, align: 'right' });
+        document.text(money(line.taxAmount), 394, rowY, { width: 65, align: 'right' });
+        document.text(money(line.total), 462, rowY, { width: 83, align: 'right' });
         document.moveDown(0.8);
       }
       document.moveDown();
@@ -389,38 +493,71 @@ class InvoiceService {
   }
 
   static createLegacySnapshot(invoice) {
+    const currency = invoice.currency || 'USD';
+    const precision = Number.isInteger(invoice.currencyPrecision)
+      ? invoice.currencyPrecision
+      : getCurrencyPrecision(currency);
+    const amountString = (value) => (value == null ? '0' : String(value));
+    const subtotalMinor = toMinorUnits(amountString(invoice.subtotal), precision, 'subtotal');
+    const discountMinor = toMinorUnits(amountString(invoice.discount), precision, 'discount');
+    const taxableSubtotalMinor = subtotalMinor > discountMinor ? subtotalMinor - discountMinor : 0n;
+    const items = (invoice.items || []).map((line) => {
+      const quantity = Number(line.quantity || 0);
+      const subtotalMinorForLine = line.subtotal == null
+        ? 0n
+        : toMinorUnits(amountString(line.subtotal), precision, 'line subtotal');
+      const unitPriceMinor = line.unitPrice != null
+        ? toMinorUnits(amountString(line.unitPrice), precision, 'unit price')
+        : (quantity > 0 ? subtotalMinorForLine / BigInt(quantity) : 0n);
+      const grossMinor = line.subtotal == null ? unitPriceMinor * BigInt(quantity) : subtotalMinorForLine;
+      const discountMinorForLine = line.discount == null
+        ? 0n
+        : toMinorUnits(amountString(line.discount), precision, 'line discount');
+      const taxableMinor = line.taxableAmount == null
+        ? (grossMinor > discountMinorForLine ? grossMinor - discountMinorForLine : 0n)
+        : toMinorUnits(amountString(line.taxableAmount), precision, 'taxable amount');
+      const taxMinor = line.taxAmount == null
+        ? 0n
+        : toMinorUnits(amountString(line.taxAmount), precision, 'line tax');
+      return {
+        itemId: line.item?._id ? String(line.item._id) : '',
+        name: line.descriptionSnapshot || 'Item',
+        description: line.descriptionSnapshot || '',
+        quantity,
+        unitPrice: fromMinorUnits(unitPriceMinor, precision),
+        subtotal: fromMinorUnits(grossMinor, precision),
+        discount: fromMinorUnits(discountMinorForLine, precision),
+        taxableAmount: fromMinorUnits(taxableMinor, precision),
+        taxRateBps: line.taxRateBps || 0,
+        taxAmount: fromMinorUnits(taxMinor, precision),
+        total: fromMinorUnits(taxableMinor + taxMinor, precision),
+      };
+    });
+    const taxMinor = invoice.tax == null
+      ? items.reduce((sum, line) => sum + toMinorUnits(line.taxAmount, precision, 'tax'), 0n)
+      : toMinorUnits(amountString(invoice.tax), precision, 'tax');
+    const totalMinor = invoice.total == null ? taxableSubtotalMinor + taxMinor : toMinorUnits(amountString(invoice.total), precision, 'total');
+
     return {
       version: 1,
       invoiceNumber: invoice.number,
-      currency: invoice.currency || 'USD',
-      currencyPrecision: invoice.currencyPrecision || 2,
+      currency,
+      currencyPrecision: precision,
       customer: {
-        id: String(invoice.customer._id),
-        name: invoice.customer.name,
-        company: invoice.customer.company || '',
-        email: invoice.customer.email,
-        phone: invoice.customer.phone,
-        addresses: invoice.customer.addresses || [],
+        id: invoice.customer?._id ? String(invoice.customer._id) : '',
+        name: 'Customer details unavailable (legacy invoice)',
+        company: '',
+        email: '',
+        phone: '',
+        addresses: [],
       },
-      items: invoice.items.map((line) => ({
-        itemId: String(line.item._id),
-        name: line.item.name,
-        description: line.item.description || '',
-        quantity: line.quantity,
-        unitPrice: String(line.unitPrice || line.subtotal || '0'),
-        subtotal: String(line.subtotal || '0'),
-        discount: String(line.discount || '0'),
-        taxableAmount: String(line.taxableAmount || line.subtotal || '0'),
-        taxRateBps: line.taxRateBps || 0,
-        taxAmount: String(line.taxAmount || '0'),
-        total: String(line.total || line.subtotal || '0'),
-      })),
+      items,
       totals: {
-        subtotal: String(invoice.subtotal || '0'),
-        discount: String(invoice.discount || '0'),
-        taxableSubtotal: String(invoice.subtotal || '0'),
-        tax: String(invoice.tax || '0'),
-        total: String(invoice.total || '0'),
+        subtotal: fromMinorUnits(subtotalMinor, precision),
+        discount: fromMinorUnits(discountMinor, precision),
+        taxableSubtotal: fromMinorUnits(taxableSubtotalMinor, precision),
+        tax: fromMinorUnits(taxMinor, precision),
+        total: fromMinorUnits(totalMinor, precision),
       },
     };
   }
@@ -539,7 +676,7 @@ class InvoiceService {
       const snapshot = invoice.issuedSnapshot || invoice.snapshot || this.createLegacySnapshot(invoice);
       const frozenInvoice = invoice.issuedSnapshot
         ? invoice
-        : await invoiceRepository.freezeIssuedSnapshot(invoice._id, merchantId, snapshot);
+        : await invoiceRepository.freezeIssuedSnapshot(invoice._id, merchantId, snapshot, invoice.snapshot);
       if (!frozenInvoice) {
         delivery = await invoiceRepository.updateDelivery(delivery._id, merchantId, {
           status: 'failed',

@@ -97,11 +97,14 @@ const allocateProportionally = (amount, weights, totalWeight) => {
 const calculateInvoice = ({ lines, discount = '0', currency }) => {
   const precision = getCurrencyPrecision(currency);
   const calculatedLines = lines.map((line) => {
+    if (!Number.isSafeInteger(line.quantity) || line.quantity < 1) {
+      throw new Error('Invoice quantities must be positive integers');
+    }
     const unitPriceMinor = toMinorUnits(line.item.price, precision, `Price for ${line.item.name}`);
     const quantity = BigInt(line.quantity);
     const grossMinor = unitPriceMinor * quantity;
-    const taxRateBps = Number.isInteger(line.item.taxRateBps) ? line.item.taxRateBps : 0;
-    if (taxRateBps < 0 || taxRateBps > 10000) throw new Error('Item tax rate must be between 0 and 10000 basis points');
+    const taxRateBps = line.item.taxRateBps ?? 0;
+    if (!Number.isInteger(taxRateBps) || taxRateBps < 0 || taxRateBps > 10000) throw new Error('Item tax rate must be between 0 and 10000 basis points');
     return { ...line, unitPriceMinor, grossMinor, taxRateBps };
   });
 

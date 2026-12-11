@@ -6,7 +6,10 @@
 const { Invoice } = require('../../models/invoice');
 const { InvoiceCounter } = require('../../models/invoiceCounter');
 const { InvoiceDelivery } = require('../../models/invoiceDelivery');
+const { Customer } = require('../../models/customer');
+const mongoose = require('mongoose');
 const BaseRepository = require('./baseRepository');
+const { invoiceReferencesAreAccessible } = require('../utils/invoiceSnapshot');
 
 class InvoiceRepository extends BaseRepository {
   constructor() {
@@ -39,32 +42,80 @@ class InvoiceRepository extends BaseRepository {
       match.issued.$gte = boundedStart;
       match.issued.$lte = boundedEnd;
     }
-    if (search) {
-      const safeSearch = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const customers = await require('../../models/customer').Customer.find({
-        merchant: merchantId,
-        $or: [
-          { name: { $regex: safeSearch, $options: 'i' } },
-          { company: { $regex: safeSearch, $options: 'i' } },
-          { email: { $regex: safeSearch, $options: 'i' } },
-        ],
-      }).select('_id').limit(500);
-      const searchClause = { $or: [
-        { number: { $regex: safeSearch, $options: 'i' } },
-        { customer: { $in: customers.map((customer) => customer._id) } },
-      ] };
-      match.$and = [...(match.$and || []), searchClause];
-    }
-
     const sort = { [sortBy]: sortOrder === 'asc' ? 1 : -1, _id: sortOrder === 'asc' ? 1 : -1 };
-    const [documents, total] = await Promise.all([
-      this.model.find(match)
-        .select('number customer issued due subtotal discount tax total currency currencyPrecision status createdAt updatedAt')
-        .populate({ path: 'customer', select: 'name company email' })
-        .populate({ path: 'payment', select: 'status amount amount_paid amount_due currency' })
-        .sort(sort).skip(skip).limit(limit),
-      this.model.countDocuments(match),
-    ]);
+    const projection = 'number customer issued due subtotal discount tax total currency currencyPrecision status createdAt updatedAt';
+    let documents;
+    let total;
+
+    if (search) {
+      const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const customerSearch = {
+        $or: [
+          { name: { $regex: escaped, $options: 'i' } },
+          { company: { $regex: escaped, $options: 'i' } },
+          { email: { $regex: escaped, $options: 'i' } },
+        ],
+      };
+      const lookup = {
+        $lookup: {
+          from: Customer.collection.name,
+          let: { invoiceCustomerId: '$customer' },
+          pipeline: [
+            {
+              $match: {
+                $expr: { $eq: ['$_id', '$$invoiceCustomerId'] },
+                merchant: new mongoose.Types.ObjectId(merchantId),
+                ...customerSearch,
+              },
+            },
+            { $project: { _id: 1 } },
+          ],
+          as: 'matchingCustomer',
+        },
+      };
+      const searchMatch = {
+        $match: {
+          $or: [
+            { number: { $regex: escaped, $options: 'i' } },
+            { matchingCustomer: { $ne: [] } },
+          ],
+        },
+      };
+      const [aggregated] = await this.model.aggregate([
+        { $match: match },
+        lookup,
+        searchMatch,
+        {
+          $facet: {
+            rows: [
+              { $sort: sort },
+              { $skip: skip },
+              { $limit: limit },
+              { $project: { _id: 1 } },
+            ],
+            total: [{ $count: 'total' }],
+          },
+        },
+      ]);
+      total = aggregated?.total?.[0]?.total ?? 0;
+      const ids = (aggregated?.rows ?? []).map((row) => row._id);
+      documents = ids.length
+        ? await this.model.find({ _id: { $in: ids }, merchant: merchantId })
+          .select(projection)
+          .populate({ path: 'customer', select: 'name company email' })
+          .populate({ path: 'payment', select: 'status amount amount_paid amount_due currency' })
+          .sort(sort)
+        : [];
+    } else {
+      [documents, total] = await Promise.all([
+        this.model.find(match)
+          .select(projection)
+          .populate({ path: 'customer', select: 'name company email' })
+          .populate({ path: 'payment', select: 'status amount amount_paid amount_due currency' })
+          .sort(sort).skip(skip).limit(limit),
+        this.model.countDocuments(match),
+      ]);
+    }
     const ids = documents.map((invoice) => invoice._id);
     const deliveryRows = ids.length
       ? await InvoiceDelivery.aggregate([
@@ -134,10 +185,10 @@ class InvoiceRepository extends BaseRepository {
     return this.model.create(invoiceData);
   }
 
-  async updateForMerchant(invoiceId, merchantId, invoiceData) {
+  async updateForMerchant(invoiceId, merchantId, invoiceData, expectedSnapshot) {
     const { number, merchant, payment, ...editableData } = invoiceData;
     return this.model.findOneAndUpdate(
-      { _id: invoiceId, merchant: merchantId, status: { $in: ['draft', null] }, issuedSnapshot: { $exists: false } },
+      { _id: invoiceId, merchant: merchantId, status: { $in: ['draft', null] }, issuedSnapshot: { $exists: false }, snapshot: expectedSnapshot ?? null },
       { $set: editableData },
       { new: true, runValidators: true }
     );
@@ -151,9 +202,9 @@ class InvoiceRepository extends BaseRepository {
     return this.model.findOne({ merchant: merchantId, createIdempotencyKey: key }).select('+createRequestHash');
   }
 
-  async freezeIssuedSnapshot(invoiceId, merchantId, snapshot) {
+  async freezeIssuedSnapshot(invoiceId, merchantId, snapshot, expectedSnapshot) {
     return this.model.findOneAndUpdate(
-      { _id: invoiceId, merchant: merchantId, status: { $in: ['draft', null] }, issuedSnapshot: { $exists: false } },
+      { _id: invoiceId, merchant: merchantId, status: { $in: ['draft', null] }, issuedSnapshot: { $exists: false }, snapshot: expectedSnapshot ?? null },
       { $set: { issuedSnapshot: snapshot } },
       { new: true }
     );
@@ -244,14 +295,7 @@ class InvoiceRepository extends BaseRepository {
       { path: 'items.item', model: 'Item' },
     ]);
 
-    if (!invoice || !invoice.customer || String(invoice.customer.merchant) !== String(merchantId)) {
-      return null;
-    }
-
-    const itemsAreOwned = invoice.items.every((line) => (
-      line.item && String(line.item.merchant) === String(merchantId)
-    ));
-    return itemsAreOwned ? invoice : null;
+    return invoiceReferencesAreAccessible(invoice, merchantId) ? invoice : null;
   }
 
   /**

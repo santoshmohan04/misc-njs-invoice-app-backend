@@ -6,6 +6,7 @@
 const itemRepository = require('../repositories/itemRepository');
 const { createSuccessResponse, createErrorResponse } = require('../helpers/responseHelper');
 const Logger = require('../utils/logger');
+const { createPaginationMetadata } = require('../validations/listValidations');
 
 class ItemService {
   /**
@@ -58,11 +59,14 @@ class ItemService {
     try {
       Logger.info('Get all items attempt', { merchantId });
 
-      const items = await itemRepository.findByMerchant(merchantId, options);
+      const result = await itemRepository.listForMerchant(merchantId, options);
 
-      Logger.info('Items retrieved successfully', { merchantId, count: items.length });
+      Logger.info('Items retrieved successfully', { merchantId, count: result.documents.length });
 
-      return createSuccessResponse({ items }, 'Items retrieved successfully');
+      return createSuccessResponse({
+        items: result.documents,
+        pagination: createPaginationMetadata({ ...options, total: result.total }),
+      }, 'Items retrieved successfully');
 
     } catch (error) {
       Logger.error('Get all items failed', { error: error.message, merchantId });
@@ -191,11 +195,14 @@ class ItemService {
     try {
       Logger.info('Item search attempt', { merchantId, searchTerm });
 
-      const items = await itemRepository.search(searchTerm, merchantId, options);
+      const result = await itemRepository.listForMerchant(merchantId, { ...options, search: searchTerm });
 
-      Logger.info('Item search completed', { merchantId, searchTerm, count: items.length });
+      Logger.info('Item search completed', { merchantId, searchTerm, count: result.documents.length });
 
-      return createSuccessResponse({ items }, 'Items found successfully');
+      return createSuccessResponse({
+        items: result.documents,
+        pagination: createPaginationMetadata({ ...options, total: result.total }),
+      }, 'Items found successfully');
 
     } catch (error) {
       Logger.error('Item search failed', { error: error.message, merchantId, searchTerm });

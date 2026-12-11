@@ -7,6 +7,7 @@ const customerRepository = require('../repositories/customerRepository');
 const { createSuccessResponse, createErrorResponse } = require('../helpers/responseHelper');
 const Logger = require('../utils/logger');
 const AuditService = require('./auditService');
+const { createPaginationMetadata } = require('../validations/listValidations');
 
 class CustomerService {
   /**
@@ -25,10 +26,12 @@ class CustomerService {
         return createErrorResponse('Customer with this email already exists', 409);
       }
 
-      // Set merchant ID
-      customerData.merchant = merchantId;
-
-      const customer = await customerRepository.create(customerData);
+      const { address, ...data } = customerData;
+      const customer = await customerRepository.create({
+        ...data,
+        ...(data.addresses === undefined && address !== undefined ? { addresses: [address] } : {}),
+        merchant: merchantId,
+      });
 
       await AuditService.log({
         actorId: merchantId,
@@ -67,11 +70,14 @@ class CustomerService {
     try {
       Logger.info('Get all customers attempt', { merchantId });
 
-      const customers = await customerRepository.findByMerchant(merchantId, options);
+      const result = await customerRepository.listForMerchant(merchantId, options);
 
-      Logger.info('Customers retrieved successfully', { merchantId, count: customers.length });
+      Logger.info('Customers retrieved successfully', { merchantId, count: result.documents.length });
 
-      return createSuccessResponse({ customers }, 'Customers retrieved successfully');
+      return createSuccessResponse({
+        customers: result.documents,
+        pagination: createPaginationMetadata({ ...options, total: result.total }),
+      }, 'Customers retrieved successfully');
 
     } catch (error) {
       Logger.error('Get all customers failed', { error: error.message, merchantId });
@@ -130,7 +136,17 @@ class CustomerService {
         }
       }
 
-      const customer = await customerRepository.updateById(customerId, updateData, {
+      const { address, addresses, ...data } = updateData;
+      const existingAddresses = existingCustomer.addresses ?? [];
+      const persistedAddresses = addresses !== undefined
+        ? addresses
+        : address !== undefined
+          ? [address, ...existingAddresses.slice(1)]
+          : undefined;
+      const customer = await customerRepository.updateById(customerId, {
+        ...data,
+        ...(persistedAddresses !== undefined ? { addresses: persistedAddresses } : {}),
+      }, {
         new: true,
         runValidators: true
       });
