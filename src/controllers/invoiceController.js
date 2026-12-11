@@ -41,7 +41,7 @@ const getInvoiceData = (body) => ({
 
 const readIdempotencyKey = (req, res) => {
   const { error, value } = idempotencyKeySchema.validate(req.get('Idempotency-Key'));
-  if (error) {
+  if (error || !value) {
     sendError(res, 'A valid Idempotency-Key header is required', 400, { code: 'INVALID_IDEMPOTENCY_KEY' });
     return null;
   }

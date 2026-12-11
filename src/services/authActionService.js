@@ -27,7 +27,13 @@ class AuthActionService {
     const route = purpose === 'password_reset' ? 'password-reset' : 'verify-email';
     const link = `${origin}/${route}?token=${encodeURIComponent(token)}`;
     const nodemailer = require('nodemailer');
-    const transporter = nodemailer.createTransport({ service: config.email.service, auth: { user: config.email.user, pass: config.email.pass } });
+    const transporter = nodemailer.createTransport({
+      service: config.email.service,
+      auth: { user: config.email.user, pass: config.email.pass },
+      connectionTimeout: 10000,
+      greetingTimeout: 10000,
+      socketTimeout: 15000,
+    });
     await transporter.sendMail({
       from: config.email.from,
       to: user.email,

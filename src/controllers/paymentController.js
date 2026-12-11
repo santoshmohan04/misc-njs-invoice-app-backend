@@ -16,6 +16,7 @@ const asyncHandler = require('../helpers/asyncHandler');
 
 // Validation schemas
 const { createSchema, processSchema } = require('../validations/paymentValidations');
+const { idParamSchema } = require('../validations/commonValidations');
 
 // Response helpers
 const { sendSuccess, sendError } = require('../helpers/responseHelper');
@@ -159,7 +160,7 @@ router.get('/all', authenticate, asyncHandler(async (req, res) => {
  *       500:
  *         $ref: '#/components/responses/ServerError'
  */
-router.get('/:id', authenticate, asyncHandler(async (req, res) => {
+router.get('/:id', authenticate, validate(idParamSchema, 'params'), asyncHandler(async (req, res) => {
   const result = await PaymentService.getById(req.params.id, req.user._id);
 
   if (!result.success) {
@@ -214,7 +215,7 @@ router.get('/:id', authenticate, asyncHandler(async (req, res) => {
  *       500:
  *         $ref: '#/components/responses/ServerError'
  */
-router.put('/:id/status', authenticate, asyncHandler(async (req, res) => {
+router.put('/:id/status', authenticate, validate(idParamSchema, 'params'), asyncHandler(async (req, res) => {
   const { status } = req.body;
 
   if (!status) {
@@ -272,7 +273,7 @@ router.put('/:id/status', authenticate, asyncHandler(async (req, res) => {
  *       500:
  *         $ref: '#/components/responses/ServerError'
  */
-router.post('/:id/process', authenticate, validate(processSchema), asyncHandler(async (req, res) => {
+router.post('/:id/process', authenticate, validate(idParamSchema, 'params'), validate(processSchema), asyncHandler(async (req, res) => {
   const paymentMethod = {
     id: req.body.paymentMethodId,
     type: req.body.type || 'card'

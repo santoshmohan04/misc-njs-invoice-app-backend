@@ -85,12 +85,14 @@ const run = async () => {
   const invoicesPayload = customers.map((customer, i) => {
     const firstItem = items[i % items.length];
     const secondItem = items[(i + 3) % items.length];
+    const firstUnitPrice = Number(firstItem.price.toString());
+    const secondUnitPrice = Number(secondItem.price.toString());
 
     const qtyOne = (i % 3) + 1;
     const qtyTwo = ((i + 1) % 2) + 1;
 
-    const lineOneSubtotal = Number((firstItem.price * qtyOne).toFixed(2));
-    const lineTwoSubtotal = Number((secondItem.price * qtyTwo).toFixed(2));
+    const lineOneSubtotal = Number((firstUnitPrice * qtyOne).toFixed(2));
+    const lineTwoSubtotal = Number((secondUnitPrice * qtyTwo).toFixed(2));
     const subtotal = Number((lineOneSubtotal + lineTwoSubtotal).toFixed(2));
     const discount = Number((i % 5 === 0 ? subtotal * 0.05 : 0).toFixed(2));
     const total = Number((subtotal - discount).toFixed(2));
@@ -105,23 +107,28 @@ const run = async () => {
       number: `INV-${runTag}-${String(i + 1).padStart(4, '0')}`,
       merchant: merchant._id,
       customer: customer._id,
-      issued: formatDateOnly(issued),
-      due: formatDateOnly(due),
+      issued,
+      due,
+      status: i % 4 === 0 ? 'draft' : i % 4 === 1 ? 'paid' : 'issued',
       items: [
         {
           item: firstItem._id,
           quantity: qtyOne,
-          subtotal: lineOneSubtotal,
+          unitPrice: firstUnitPrice.toFixed(2),
+          subtotal: lineOneSubtotal.toFixed(2),
+          taxableAmount: lineOneSubtotal.toFixed(2),
         },
         {
           item: secondItem._id,
           quantity: qtyTwo,
-          subtotal: lineTwoSubtotal,
+          unitPrice: secondUnitPrice.toFixed(2),
+          subtotal: lineTwoSubtotal.toFixed(2),
+          taxableAmount: lineTwoSubtotal.toFixed(2),
         },
       ],
-      subtotal,
-      discount,
-      total,
+      subtotal: subtotal.toFixed(2),
+      discount: discount.toFixed(2),
+      total: total.toFixed(2),
     };
   });
 
@@ -131,19 +138,19 @@ const run = async () => {
 
   const paymentsPayload = invoices.map((invoice, i) => {
     const status = randomFrom(statusPool);
-    const amount = invoice.total;
+    const amount = Number(invoice.total.toString());
     const amountPaid = status === 'completed' ? amount : Number((amount * (i % 4 === 0 ? 0.4 : 0)).toFixed(2));
 
     return {
       merchant: merchant._id,
       invoice: invoice._id,
       status,
-      amount,
+      amount: amount.toFixed(2),
       currency: 'usd',
       method: randomFrom(['card', 'bank_transfer', 'cash', 'check']),
       paid_on: new Date(),
-      amount_paid: amountPaid,
-      amount_due: Number((amount - amountPaid).toFixed(2)),
+      amount_paid: amountPaid.toFixed(2),
+      amount_due: Number((amount - amountPaid).toFixed(2)).toFixed(2),
       processedAt: status === 'completed' ? new Date() : null,
     };
   });
@@ -156,7 +163,7 @@ const run = async () => {
       update: {
         $inc: {
           number_invoices: 1,
-          total: invoice.total,
+          total: Number(invoice.total.toString()),
         },
       },
     },
@@ -196,16 +203,20 @@ const run = async () => {
 
   const webhookEvents = await ProcessedWebhookEvent.insertMany(webhookPayload, { ordered: false });
 
-  const refreshTokenPayload = Array.from({ length: TOTAL }, (_, i) => ({
-    userId: merchant._id,
-    token: crypto.randomBytes(32).toString('hex'),
-    expiresAt: new Date(Date.now() + (7 + i) * 24 * 60 * 60 * 1000),
-    revoked: i % 5 === 0,
-    deviceInfo: `Demo Device ${i + 1}`,
-    ipAddress: `10.0.0.${(i % 254) + 1}`,
-    fingerprint: crypto.createHash('sha256').update(`${runTag}-${i}`).digest('hex').slice(0, 32),
-    lastUsedAt: new Date(),
-  }));
+  const refreshTokenPayload = Array.from({ length: TOTAL }, (_, i) => {
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    return {
+      userId: merchant._id,
+      tokenHash: crypto.createHash('sha256').update(rawToken).digest('hex'),
+      familyId: crypto.randomUUID(),
+      expiresAt: new Date(Date.now() + (7 + i) * 24 * 60 * 60 * 1000),
+      revoked: i % 5 === 0,
+      deviceInfo: `Demo Device ${i + 1}`,
+      ipAddress: `10.0.0.${(i % 254) + 1}`,
+      fingerprint: crypto.createHash('sha256').update(`${runTag}-${i}`).digest('hex').slice(0, 32),
+      lastUsedAt: new Date(),
+    };
+  });
 
   const refreshTokens = await RefreshToken.insertMany(refreshTokenPayload, { ordered: false });
 

@@ -16,6 +16,7 @@ const asyncHandler = require('../helpers/asyncHandler');
 
 // Validation schemas
 const { createSchema, updateSchema } = require('../validations/customerValidations');
+const { idParamSchema } = require('../validations/commonValidations');
 const {
   customerListQuerySchema,
   resolveListOptions,
@@ -172,7 +173,7 @@ router.get('/all', authenticate, validate(customerListQuerySchema, 'query'), asy
  *       500:
  *         $ref: '#/components/responses/ServerError'
  */
-router.get('/:id', authenticate, asyncHandler(async (req, res) => {
+router.get('/:id', authenticate, validate(idParamSchema, 'params'), asyncHandler(async (req, res) => {
   const result = await CustomerService.getById(req.params.id, req.user._id);
 
   if (!result.success) {
@@ -221,7 +222,7 @@ router.get('/:id', authenticate, asyncHandler(async (req, res) => {
  *       500:
  *         $ref: '#/components/responses/ServerError'
  */
-router.put('/:id', authenticate, validate(updateSchema), asyncHandler(async (req, res) => {
+router.put('/:id', authenticate, validate(idParamSchema, 'params'), validate(updateSchema), asyncHandler(async (req, res) => {
   const updateData = {
     name: req.body.name,
     email: req.body.email,
@@ -265,7 +266,7 @@ router.put('/:id', authenticate, validate(updateSchema), asyncHandler(async (req
  *       500:
  *         $ref: '#/components/responses/ServerError'
  */
-router.delete('/:id', authenticate, asyncHandler(async (req, res) => {
+router.delete('/:id', authenticate, validate(idParamSchema, 'params'), asyncHandler(async (req, res) => {
   const result = await CustomerService.delete(req.params.id, req.user._id);
 
   if (!result.success) {

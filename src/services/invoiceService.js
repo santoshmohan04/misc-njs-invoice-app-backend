@@ -356,7 +356,7 @@ class InvoiceService {
         });
       }
       const allowed = {
-        draft: ['void', 'archived'],
+        draft: ['issued', 'void', 'archived'],
         issued: ['void', 'archived'],
         paid: ['archived'],
         void: ['archived'],
@@ -366,6 +366,13 @@ class InvoiceService {
         return createErrorResponse('Invoice status transition is not allowed', 409, {
           code: 'INVALID_INVOICE_TRANSITION', currentStatus: invoice.status, requestedStatus: targetStatus,
         });
+      }
+      if (targetStatus === 'issued' && !invoice.issuedSnapshot) {
+        const snapshot = invoice.snapshot || this.createLegacySnapshot(invoice);
+        const frozen = await invoiceRepository.freezeIssuedSnapshot(invoice._id, merchantId, snapshot, invoice.snapshot);
+        if (!frozen) {
+          return createErrorResponse('Invoice status changed; reload and retry', 409, { code: 'INVOICE_STATUS_CONFLICT' });
+        }
       }
       const updated = await invoiceRepository.transitionStatus(
         invoiceId, merchantId, invoice.status, targetStatus, actorId, reason
@@ -707,6 +714,9 @@ class InvoiceService {
       const transporter = nodemailer.createTransport({
         service: config.email.service,
         auth: { user: config.email.user, pass: config.email.pass },
+        connectionTimeout: 10000,
+        greetingTimeout: 10000,
+        socketTimeout: 15000,
       });
       const baseUrl = String(config.security.frontendUrl).replace(/\/$/, '');
       const recipient = snapshot.customer.email;
