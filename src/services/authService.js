@@ -95,7 +95,13 @@ class AuthService {
     try {
       Logger.info('User login attempt');
 
-      const user = await userRepository.findByCredentials(email, password);
+      let user;
+      try {
+        user = await userRepository.findByCredentials(email, password);
+      } catch (authError) {
+        Logger.error('User login failed', { errorName: authError.name, errorCode: authError.code });
+        return createErrorResponse(authError.message, 401);
+      }
 
       // Generate new tokens
       const accessToken = generateAccessToken({ _id: user._id, tokenVersion: user.tokenVersion || 0 });
@@ -138,8 +144,8 @@ class AuthService {
       }, 'Login successful');
 
     } catch (error) {
-      Logger.error('User login failed', { errorName: error.name, errorCode: error.code });
-      return createErrorResponse(error.message, 401);
+      Logger.error('User login failed', { errorName: error.name, errorCode: error.code, error: error.message });
+      return createErrorResponse('Login failed', 500);
     }
   }
 
