@@ -1,6 +1,8 @@
 const Joi = require('joi');
 
 const objectIdPattern = /^[0-9a-fA-F]{24}$/;
+const MAX_INVOICE_SKIP = 10000;
+const MAX_INVOICE_PAGE = 10000;
 
 const invoiceFields = {
   customer: Joi.string().pattern(objectIdPattern).message('Invalid ObjectId for customer').required(),
@@ -63,9 +65,9 @@ const idempotencyKeySchema = Joi.string()
   .pattern(/^[A-Za-z0-9._:-]+$/);
 
 const listQuerySchema = Joi.object({
-  page: Joi.number().integer().min(1).max(10000).optional(),
+  page: Joi.number().integer().min(1).max(MAX_INVOICE_PAGE).optional(),
   limit: Joi.number().integer().min(1).max(100).default(25),
-  skip: Joi.number().integer().min(0).max(10000).default(0),
+  skip: Joi.number().integer().min(0).max(MAX_INVOICE_SKIP).default(0),
   search: Joi.string().trim().max(100).allow(''),
   status: Joi.string().valid('draft', 'issued', 'paid', 'void', 'archived'),
   startDate: Joi.date().iso(),
@@ -73,9 +75,10 @@ const listQuerySchema = Joi.object({
   sortBy: Joi.string().valid('createdAt', 'issued', 'due', 'number', 'total').default('createdAt'),
   sortOrder: Joi.string().valid('asc', 'desc').default('desc'),
 }).custom((query, helpers) => {
+  query.usesPage = query.page !== undefined;
   if (query.page !== undefined) {
     query.skip = (query.page - 1) * query.limit;
-    if (query.skip > 10000) return helpers.error('any.invalid');
+    if (query.skip > MAX_INVOICE_SKIP) return helpers.error('any.invalid');
   }
   query.page = query.page ?? Math.floor(query.skip / query.limit) + 1;
   const end = query.endDate || new Date();
@@ -100,4 +103,6 @@ module.exports = {
   idempotencyKeySchema,
   listQuerySchema,
   statusTransitionSchema,
+  MAX_INVOICE_SKIP,
+  MAX_INVOICE_PAGE,
 };

@@ -1,9 +1,11 @@
 const Joi = require('joi');
+const MAX_LIST_PAGE = 10000;
+const MAX_LIST_SKIP = 1000000;
 
 const paginationFields = {
-  page: Joi.number().integer().min(1).max(10000).optional(),
+  page: Joi.number().integer().min(1).max(MAX_LIST_PAGE).optional(),
   limit: Joi.number().integer().min(1).max(100).default(50),
-  skip: Joi.number().integer().min(0).max(1000000).optional(),
+  skip: Joi.number().integer().min(0).max(MAX_LIST_SKIP).optional(),
   search: Joi.string().trim().max(100).allow('').optional(),
   sortBy: Joi.string().trim().max(32).optional(),
   sortOrder: Joi.string().valid('asc', 'desc').optional(),
@@ -46,15 +48,18 @@ const resolveListOptions = (query, defaultSortBy) => {
     page,
     limit,
     skip,
+    maxNextSkip: query.page === undefined
+      ? MAX_LIST_SKIP
+      : Math.min(MAX_LIST_SKIP, (MAX_LIST_PAGE - 1) * limit),
     search: query.search,
     sortBy,
     sortOrder,
   };
 };
 
-const createPaginationMetadata = ({ page, limit, skip, total }) => {
+const createPaginationMetadata = ({ page, limit, skip, total, maxNextSkip = Infinity }) => {
   const totalPages = Math.ceil(total / limit);
-  const hasNextPage = skip + limit < total;
+  const hasNextPage = skip + limit < total && skip + limit <= maxNextSkip;
   const hasPreviousPage = skip > 0;
 
   return {

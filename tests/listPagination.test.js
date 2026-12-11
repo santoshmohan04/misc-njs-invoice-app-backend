@@ -58,6 +58,7 @@ const {
   resolveListOptions,
   createPaginationMetadata,
 } = require('../src/validations/listValidations');
+const { listQuerySchema, MAX_INVOICE_SKIP, MAX_INVOICE_PAGE } = require('../src/validations/invoiceValidations');
 
 const app = express();
 app.use(express.json());
@@ -91,7 +92,7 @@ describe('server-backed list pagination', () => {
     });
     expect(error).toBeUndefined();
     expect(resolveListOptions(value, 'name')).toEqual({
-      page: 3, limit: 20, skip: 40, search: 'Jane', sortBy: 'name', sortOrder: 'asc',
+      page: 3, limit: 20, skip: 40, maxNextSkip: 199980, search: 'Jane', sortBy: 'name', sortOrder: 'asc',
     });
     expect(createPaginationMetadata({ page: 3, limit: 20, skip: 40, total: 45 })).toEqual({
       page: 3, limit: 20, skip: 40, total: 45, totalItems: 45, totalPages: 3,
@@ -120,7 +121,7 @@ describe('server-backed list pagination', () => {
     expect(response.body.data.customers).toEqual([]);
     expect(customerService.getAll).toHaveBeenCalledWith(
       '64a1b2c3d4e5f6a7b8c9d001',
-      { page: 2, limit: 10, skip: 10, search: 'Jane', sortBy: 'name', sortOrder: 'desc' },
+      { page: 2, limit: 10, skip: 10, maxNextSkip: 99990, search: 'Jane', sortBy: 'name', sortOrder: 'desc' },
     );
     await request(app).get('/customer/all?page=0&limit=101').expect(400);
     expect(customerService.getAll).toHaveBeenCalledTimes(1);
@@ -198,7 +199,7 @@ describe('server-backed list pagination', () => {
     await request(app).get('/item/all?page=1&limit=5&sortBy=price&sortOrder=desc').expect(200);
     expect(itemService.getAll).toHaveBeenCalledWith(
       '64a1b2c3d4e5f6a7b8c9d001',
-      { page: 1, limit: 5, skip: 0, sortBy: 'price', sortOrder: 'desc' },
+      { page: 1, limit: 5, skip: 0, maxNextSkip: 49995, sortBy: 'price', sortOrder: 'desc' },
     );
   });
 
@@ -217,7 +218,7 @@ describe('server-backed list pagination', () => {
     expect(itemService.search).toHaveBeenCalledWith(
       'Product',
       '64a1b2c3d4e5f6a7b8c9d001',
-      { page: 2, limit: 5, skip: 5, search: 'Product', sortBy: 'name', sortOrder: 'asc' },
+      { page: 2, limit: 5, skip: 5, maxNextSkip: 49995, search: 'Product', sortBy: 'name', sortOrder: 'asc' },
     );
   });
 
@@ -249,5 +250,50 @@ describe('server-backed list pagination', () => {
     );
     await request(app).get('/invoice/all?page=0&limit=101').expect(400);
     expect(invoiceService.getAll).toHaveBeenCalledTimes(1);
+  });
+
+  test('rejects invoice offsets and pages outside the supported range without clamping', async () => {
+    invoiceService.getAll.mockResolvedValue({
+      success: true, data: { invoices: [], pagination: {} }, message: 'Invoices retrieved',
+    });
+
+    await request(app).get('/invoice/all?page=401&limit=25').expect(200);
+    expect(invoiceService.getAll).toHaveBeenLastCalledWith(
+      expect.anything(), expect.objectContaining({ page: 401, skip: 10000 }),
+    );
+    await request(app).get('/invoice/all?page=402&limit=25').expect(400);
+    await request(app).get('/invoice/all?skip=10001').expect(400);
+    expect(listQuerySchema.validate({ skip: 10000, limit: 25 }).error).toBeUndefined();
+    expect(listQuerySchema.validate({ skip: 9999, limit: 1 }).value.usesPage).toBe(false);
+    expect(listQuerySchema.validate({ page: 10000, limit: 1 }).value.usesPage).toBe(true);
+    expect(listQuerySchema.validate({ page: 10001, limit: 1 }).error).toBeDefined();
+  });
+
+  test('customer and item pagination respects page limits without blocking legacy offsets', () => {
+    for (const schema of [customerListQuerySchema, itemListQuerySchema]) {
+      const byPage = resolveListOptions(schema.validate({ page: 10000, limit: 1 }).value, 'name');
+      const bySkip = resolveListOptions(schema.validate({ skip: 9999, limit: 1 }).value, 'name');
+      expect(createPaginationMetadata({ ...byPage, total: 10001 }).hasNextPage).toBe(false);
+      expect(createPaginationMetadata({ ...bySkip, total: 10001 }).hasNextPage).toBe(true);
+      expect(schema.validate({ page: 10001, limit: 1 }).error).toBeDefined();
+    }
+  });
+
+  test.each([
+    [1, 25, 0, 0, false],
+    [1, 25, 0, 25, false],
+    [1, 25, 0, 26, true],
+    [400, 25, 9975, 10025, true],
+    [401, 25, 10000, 10026, false],
+    [10000, 1, 9999, 10001, false],
+  ])('reports supported next page for page %i, limit %i, offset %i, total %i', (page, limit, skip, total, expected) => {
+    const metadata = createPaginationMetadata({
+      page, limit, skip, total,
+      maxNextSkip: Math.min(MAX_INVOICE_SKIP, (MAX_INVOICE_PAGE - 1) * limit),
+    });
+    expect(metadata.totalItems).toBe(total);
+    expect(metadata.totalPages).toBe(Math.ceil(total / limit));
+    expect(metadata.hasNextPage).toBe(expected);
+    expect(metadata.hasMore).toBe(expected);
   });
 });

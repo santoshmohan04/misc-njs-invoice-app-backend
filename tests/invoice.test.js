@@ -13,6 +13,7 @@ jest.mock('../src/repositories/invoiceRepository', () => ({
   createForMerchant: jest.fn(),
   updateForMerchant: jest.fn(),
   findForPdfGeneration: jest.fn(),
+  listForMerchant: jest.fn(),
 }));
 
 jest.mock('../src/repositories/customerRepository', () => ({
@@ -44,6 +45,23 @@ const invoiceData = () => ({
   due: new Date('2026-02-01T00:00:00.000Z'),
   items: [{ item: itemId.toString(), quantity: 2 }],
   discount: '1.00',
+});
+
+test('invoice list stops advertising pages beyond its supported offset', async () => {
+  invoiceRepository.listForMerchant.mockResolvedValue({
+    documents: [], total: 10050, deliveries: new Map(),
+  });
+  const result = await InvoiceService.getAll(merchantId, {
+    page: 401, limit: 25, skip: 10000,
+  });
+  expect(result.data.pagination).toMatchObject({
+    totalItems: 10050, totalPages: 402, hasNextPage: false, hasMore: false,
+  });
+
+  const legacy = await InvoiceService.getAll(merchantId, {
+    page: 10000, limit: 1, skip: 9999, usesPage: false,
+  });
+  expect(legacy.data.pagination).toMatchObject({ hasNextPage: true, hasMore: true });
 });
 
 const savedInvoice = (overrides = {}) => ({

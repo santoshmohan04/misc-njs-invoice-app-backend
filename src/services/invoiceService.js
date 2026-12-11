@@ -10,6 +10,7 @@ const { User } = require('../../models/user');
 const { createSuccessResponse, createErrorResponse } = require('../helpers/responseHelper');
 const Logger = require('../utils/logger');
 const { createPaginationMetadata } = require('../validations/listValidations');
+const { MAX_INVOICE_SKIP, MAX_INVOICE_PAGE } = require('../validations/invoiceValidations');
 const storage = require('../config/storage');
 const AuditService = require('./auditService');
 const IdempotencyService = require('./idempotencyService');
@@ -316,7 +317,13 @@ class InvoiceService {
       }));
       return createSuccessResponse({
         invoices,
-        pagination: createPaginationMetadata({ ...filters, total: result.total }),
+        pagination: createPaginationMetadata({
+          ...filters,
+          total: result.total,
+          maxNextSkip: filters.usesPage === false
+            ? MAX_INVOICE_SKIP
+            : Math.min(MAX_INVOICE_SKIP, (MAX_INVOICE_PAGE - 1) * filters.limit),
+        }),
       }, 'Invoices retrieved successfully');
 
     } catch (error) {
