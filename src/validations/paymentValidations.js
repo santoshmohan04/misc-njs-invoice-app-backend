@@ -13,10 +13,10 @@ const createSchema = Joi.object({
       'string.hex': 'Invoice ID must be a valid ObjectId'
     }),
 
-  amount: Joi.number().min(0.01).precision(2).required()
+  amount: Joi.number().greater(0).required()
     .messages({
       'number.base': 'Amount must be a number',
-      'number.min': 'Amount must be greater than 0'
+      'number.greater': 'Amount must be greater than 0'
     }),
 
   currency: Joi.string().trim().length(3).uppercase().optional()

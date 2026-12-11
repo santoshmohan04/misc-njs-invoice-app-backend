@@ -71,7 +71,7 @@ router.post('/create', authenticate, validate(createSchema), asyncHandler(async 
     status: req.body.status || 'pending',
   };
 
-  const result = await PaymentService.create(paymentData, req.user._id);
+  const result = await PaymentService.create(paymentData, req.user._id, req.get('Idempotency-Key'));
 
   if (!result.success) {
     return sendError(res, result.message, result.statusCode, result.errors);

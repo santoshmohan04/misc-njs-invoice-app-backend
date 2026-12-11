@@ -10,6 +10,7 @@ const { Customer } = require('../../models/customer');
 const mongoose = require('mongoose');
 const BaseRepository = require('./baseRepository');
 const { invoiceReferencesAreAccessible } = require('../utils/invoiceSnapshot');
+const { invoicePaymentTotal, outstanding } = require('../utils/paymentAccounting');
 
 class InvoiceRepository extends BaseRepository {
   constructor() {
@@ -43,7 +44,7 @@ class InvoiceRepository extends BaseRepository {
       match.issued.$lte = boundedEnd;
     }
     const sort = { [sortBy]: sortOrder === 'asc' ? 1 : -1, _id: sortOrder === 'asc' ? 1 : -1 };
-    const projection = 'number customer issued due subtotal discount tax total currency currencyPrecision status createdAt updatedAt';
+    const projection = 'number customer issued due subtotal discount tax total amount_paid amount_due currency currencyPrecision status createdAt updatedAt';
     let documents;
     let total;
 
@@ -137,7 +138,8 @@ class InvoiceRepository extends BaseRepository {
     return this.model.findOne({ _id: invoiceId, merchant: merchantId })
       .populate({ path: 'customer', select: 'name company email phone addresses merchant' })
       .populate({ path: 'items.item', select: 'name description merchant' })
-      .populate({ path: 'payment' });
+      .populate({ path: 'payment' })
+      .populate({ path: 'payments' });
   }
 
   async transitionStatus(invoiceId, merchantId, fromStatus, toStatus, actorId, reason) {
@@ -189,7 +191,7 @@ class InvoiceRepository extends BaseRepository {
     const { number, merchant, payment, ...editableData } = invoiceData;
     return this.model.findOneAndUpdate(
       { _id: invoiceId, merchant: merchantId, status: { $in: ['draft', null] }, issuedSnapshot: { $exists: false }, snapshot: expectedSnapshot ?? null },
-      { $set: editableData },
+      { $set: { ...editableData, amount_paid: '0', amount_due: editableData.total } },
       { new: true, runValidators: true }
     );
   }
@@ -312,41 +314,22 @@ class InvoiceRepository extends BaseRepository {
           from: 'payments',
           localField: '_id',
           foreignField: 'invoice',
-          as: 'paymentRecord',
+          as: 'paymentRows',
         },
       },
-      { $unwind: { path: '$paymentRecord', preserveNullAndEmptyArrays: true } },
+      { $addFields: { collected: invoicePaymentTotal() } },
       {
         $group: {
           _id: '$currency',
           currency: { $first: '$currency' },
           totalInvoices: { $sum: 1 },
           totalAmount: { $sum: '$total' },
-          paidAmount: {
-            $sum: {
-              $cond: [
-                { $eq: ['$paymentRecord.status', 'completed'] },
-                {
-                  $ifNull: [
-                    {
-                      $cond: [
-                        { $gt: [{ $ifNull: ['$paymentRecord.amount_paid', 0] }, 0] },
-                        '$paymentRecord.amount_paid',
-                        '$paymentRecord.amount',
-                      ],
-                    },
-                    '$total',
-                  ],
-                },
-                0
-              ]
-            }
-          },
+          paidAmount: { $sum: '$collected' },
           pendingAmount: {
             $sum: {
               $cond: [
-                { $and: [{ $eq: ['$status', 'issued'] }, { $ne: ['$paymentRecord.status', 'completed'] }] },
-                '$total',
+                { $eq: ['$status', 'issued'] },
+                outstanding(),
                 0
               ]
             }

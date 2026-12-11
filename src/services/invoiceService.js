@@ -309,6 +309,8 @@ class InvoiceService {
           email: invoice.customer.email,
         } : null,
         total: invoice.total?.toString(),
+        amount_paid: invoice.amount_paid?.toString() ?? null,
+        amount_due: invoice.amount_due?.toString() ?? null,
         currency: invoice.currency || null,
         currencyPrecision: invoice.currencyPrecision ?? null,
         payment: invoice.payment ? { status: invoice.payment.status, amountDue: invoice.payment.amount_due, amountPaid: invoice.payment.amount_paid, currency: invoice.payment.currency } : null,

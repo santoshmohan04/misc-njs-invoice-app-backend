@@ -9,6 +9,7 @@ const invoiceRepository = require('../src/repositories/invoiceRepository');
 const { Invoice } = require('../models/invoice');
 const { Payment } = require('../models/payment');
 const { ProcessedWebhookEvent } = require('../models/processedWebhookEvent');
+const { PaymentSettlementService, SettlementError } = require('../src/services/paymentSettlementService');
 
 const MERCHANT_ID = '64a1b2c3d4e5f6a7b8c9d001';
 const INVOICE_ID = '64a1b2c3d4e5f6a7b8c9d020';
@@ -20,28 +21,23 @@ describe('Billing Services Unit Tests', () => {
   });
 
   describe('PaymentService', () => {
-    test('create handles not found, non-issued completed, duplicate, currency mismatch, and success', async () => {
-      jest.spyOn(invoiceRepository, 'findOne').mockResolvedValueOnce(null);
-      expect((await PaymentService.create({ invoice: INVOICE_ID, amount: 50 }, MERCHANT_ID)).statusCode).toBe(404);
+    test('create handles not found, non-issued completed, duplicate key, currency mismatch, and success', async () => {
+      const create = jest.spyOn(PaymentSettlementService, 'create');
+      create.mockRejectedValueOnce(new SettlementError('Invoice not found', 404, 'INVOICE_NOT_FOUND'));
+      expect((await PaymentService.create({ invoice: INVOICE_ID, amount: 50 }, MERCHANT_ID, 'qa-key-001')).statusCode).toBe(404);
 
-      jest.spyOn(invoiceRepository, 'findOne').mockResolvedValueOnce({ _id: INVOICE_ID, status: 'draft', total: '50.00', currency: 'USD' });
-      expect((await PaymentService.create({ invoice: INVOICE_ID, amount: 50, status: 'completed' }, MERCHANT_ID)).statusCode).toBe(409);
+      create.mockRejectedValueOnce(new SettlementError('Invoice not issued', 409, 'INVOICE_NOT_ISSUED'));
+      expect((await PaymentService.create({ invoice: INVOICE_ID, amount: 50, status: 'completed' }, MERCHANT_ID, 'qa-key-001')).statusCode).toBe(409);
 
-      jest.spyOn(invoiceRepository, 'findOne').mockResolvedValueOnce({ _id: INVOICE_ID, status: 'issued', total: '50.00', currency: 'USD' });
-      jest.spyOn(paymentRepository, 'findByInvoice').mockResolvedValueOnce({ _id: PAYMENT_ID });
-      expect((await PaymentService.create({ invoice: INVOICE_ID, amount: 50 }, MERCHANT_ID)).statusCode).toBe(409);
+      create.mockRejectedValueOnce(new SettlementError('Duplicate key', 409, 'IDEMPOTENCY_KEY_REUSED'));
+      expect((await PaymentService.create({ invoice: INVOICE_ID, amount: 50 }, MERCHANT_ID, 'qa-key-001')).statusCode).toBe(409);
 
-      jest.spyOn(invoiceRepository, 'findOne').mockResolvedValueOnce({ _id: INVOICE_ID, status: 'issued', total: '50.00', currency: 'USD' });
-      jest.spyOn(paymentRepository, 'findByInvoice').mockResolvedValueOnce(null);
-      expect((await PaymentService.create({ invoice: INVOICE_ID, amount: 50, currency: 'EUR' }, MERCHANT_ID)).statusCode).toBe(400);
+      create.mockRejectedValueOnce(new SettlementError('Currency mismatch', 400, 'CURRENCY_MISMATCH'));
+      expect((await PaymentService.create({ invoice: INVOICE_ID, amount: 50, currency: 'EUR' }, MERCHANT_ID, 'qa-key-001')).statusCode).toBe(400);
 
-      jest.spyOn(invoiceRepository, 'findOne').mockResolvedValueOnce({ _id: INVOICE_ID, status: 'issued', total: '50.00', currency: 'USD' });
-      jest.spyOn(paymentRepository, 'findByInvoice').mockResolvedValueOnce(null);
-      jest.spyOn(paymentRepository, 'create').mockResolvedValueOnce({ _id: PAYMENT_ID, status: 'completed' });
-      jest.spyOn(invoiceRepository, 'markPaidFromPayment').mockResolvedValueOnce({ _id: INVOICE_ID });
-      jest.spyOn(AuditService, 'logDurably').mockResolvedValueOnce({});
+      create.mockResolvedValueOnce({ _id: PAYMENT_ID, status: 'completed' });
       jest.spyOn(AuditService, 'log').mockResolvedValueOnce({});
-      const ok = await PaymentService.create({ invoice: INVOICE_ID, amount: 50, status: 'completed' }, MERCHANT_ID);
+      const ok = await PaymentService.create({ invoice: INVOICE_ID, amount: 50, status: 'completed' }, MERCHANT_ID, 'qa-key-001');
       expect(ok.success).toBe(true);
     });
 
@@ -56,11 +52,7 @@ describe('Billing Services Unit Tests', () => {
       jest.spyOn(paymentRepository, 'findOne').mockResolvedValueOnce({ _id: PAYMENT_ID, merchant: MERCHANT_ID });
       expect((await PaymentService.getById(PAYMENT_ID, MERCHANT_ID)).success).toBe(true);
 
-      jest.spyOn(paymentRepository, 'findOne').mockResolvedValueOnce({ _id: PAYMENT_ID, merchant: MERCHANT_ID, invoice: INVOICE_ID });
-      jest.spyOn(invoiceRepository, 'findByIdAndMerchant').mockResolvedValueOnce({ _id: INVOICE_ID, status: 'issued' });
-      jest.spyOn(paymentRepository, 'updateById').mockResolvedValueOnce({ _id: PAYMENT_ID, status: 'completed' });
-      jest.spyOn(invoiceRepository, 'markPaidFromPayment').mockResolvedValueOnce({ _id: INVOICE_ID });
-      jest.spyOn(AuditService, 'logDurably').mockResolvedValueOnce({});
+      jest.spyOn(PaymentSettlementService, 'updateStatus').mockResolvedValueOnce({ _id: PAYMENT_ID, status: 'completed' });
       jest.spyOn(AuditService, 'log').mockResolvedValueOnce({});
       expect((await PaymentService.updateStatus(PAYMENT_ID, 'completed', MERCHANT_ID)).success).toBe(true);
 
@@ -114,7 +106,7 @@ describe('Billing Services Unit Tests', () => {
   });
 
   describe('StripeWebhookService', () => {
-    test('handles duplicate, payment_intent.succeeded, payment_intent.payment_failed, charge.refunded, and unknown', async () => {
+    test('handles duplicate, payment_intent.succeeded, payment_intent.payment_failed, and unknown', async () => {
       jest.spyOn(ProcessedWebhookEvent, 'findOne').mockResolvedValueOnce({ _id: 'e1' });
       expect(await StripeWebhookService.processEvent({ id: 'evt_dup', type: 'payment_intent.succeeded' })).toEqual({
         processed: false,
@@ -123,14 +115,13 @@ describe('Billing Services Unit Tests', () => {
 
       jest.spyOn(ProcessedWebhookEvent, 'findOne').mockResolvedValue(null);
       jest.spyOn(ProcessedWebhookEvent, 'create').mockResolvedValue({});
-      jest.spyOn(paymentRepository, 'updateById').mockResolvedValue({ _id: PAYMENT_ID, invoice: INVOICE_ID, merchant: MERCHANT_ID });
-      jest.spyOn(invoiceRepository, 'markPaidFromPayment').mockResolvedValue({ _id: INVOICE_ID });
-      jest.spyOn(AuditService, 'logDurably').mockResolvedValue({});
+      jest.spyOn(paymentRepository, 'findById').mockResolvedValue({ _id: PAYMENT_ID, invoice: INVOICE_ID, merchant: MERCHANT_ID, status: 'pending', amount: 50, currency: 'USD' });
+      jest.spyOn(PaymentSettlementService, 'updateStatus').mockResolvedValue({});
 
       const s = await StripeWebhookService.processEvent({
         id: 'evt_1',
         type: 'payment_intent.succeeded',
-        data: { object: { id: 'pi_1', metadata: { paymentId: PAYMENT_ID } } },
+        data: { object: { id: 'pi_1', currency: 'usd', amount_received: 5000, metadata: { paymentId: PAYMENT_ID } } },
       });
       expect(s).toEqual({ processed: true, duplicate: false });
 

@@ -66,8 +66,8 @@ router.get('/health', (req, res) => {
  * All API routes are prefixed with /api in the main app
  */
 
-// Apply API rate limiting to all routes
-router.use('/api/', apiRateLimiter);
+// Share the general limit across canonical and legacy routes.
+router.use(['/api', '/user', '/customer', '/item', '/invoice', '/payment', '/webhooks', '/reports'], apiRateLimiter);
 
 // User routes
 router.use('/api/user', userController);

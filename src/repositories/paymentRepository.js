@@ -5,6 +5,7 @@
 
 const { Payment } = require('../../models/payment');
 const BaseRepository = require('./baseRepository');
+const { completedPaymentAmount } = require('../utils/paymentAccounting');
 
 class PaymentRepository extends BaseRepository {
   constructor() {
@@ -42,11 +43,13 @@ class PaymentRepository extends BaseRepository {
   async getStatistics(merchantId) {
     const pipeline = [
       { $match: { merchant: new (require('mongoose').Types.ObjectId)(merchantId) } },
+      { $addFields: { currency: { $toUpper: '$currency' } } },
       {
         $group: {
-          _id: null,
+          _id: '$currency',
+          currency: { $first: '$currency' },
           totalPayments: { $sum: 1 },
-          totalAmount: { $sum: { $ifNull: ['$amount', '$amount_paid'] } },
+          totalAmount: { $sum: completedPaymentAmount('$') },
           successfulPayments: {
             $sum: {
               $cond: [
@@ -78,13 +81,15 @@ class PaymentRepository extends BaseRepository {
       }
     ];
 
+    pipeline.push({ $addFields: { totalAmount: { $toString: '$totalAmount' } } });
     const result = await this.model.aggregate(pipeline);
-    return result[0] || {
-      totalPayments: 0,
-      totalAmount: 0,
-      successfulPayments: 0,
-      failedPayments: 0,
-      refundedPayments: 0,
+    return {
+      totalPayments: result.reduce((sum, row) => sum + row.totalPayments, 0),
+      successfulPayments: result.reduce((sum, row) => sum + row.successfulPayments, 0),
+      failedPayments: result.reduce((sum, row) => sum + row.failedPayments, 0),
+      refundedPayments: result.reduce((sum, row) => sum + row.refundedPayments, 0),
+      totalAmount: result.length === 1 ? result[0].totalAmount : null,
+      byCurrency: result,
     };
   }
 

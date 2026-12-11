@@ -1,8 +1,8 @@
 const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY || '');
 const { ProcessedWebhookEvent } = require('../../models/processedWebhookEvent');
 const paymentRepository = require('../repositories/paymentRepository');
-const invoiceRepository = require('../repositories/invoiceRepository');
-const AuditService = require('./auditService');
+const { PaymentSettlementService } = require('./paymentSettlementService');
+const { getCurrencyPrecision, toMinorUnits } = require('../utils/money');
 const Logger = require('../utils/logger');
 
 class StripeWebhookService {
@@ -11,6 +11,12 @@ class StripeWebhookService {
   }
 
   static async processEvent(event) {
+    if (event.type === 'charge.refunded') {
+      const error = new Error('Refund requires manual accounting reconciliation');
+      error.code = 'REFUND_RECONCILIATION_REQUIRED';
+      throw error;
+    }
+
     const existing = await ProcessedWebhookEvent.findOne({ eventId: event.id });
     if (existing) {
       return { processed: false, duplicate: true };
@@ -22,9 +28,6 @@ class StripeWebhookService {
         break;
       case 'payment_intent.payment_failed':
         await this.handlePaymentIntentFailed(event.data.object, event.id);
-        break;
-      case 'charge.refunded':
-        await this.handleChargeRefunded(event.data.object, event.id);
         break;
       default:
         Logger.info('stripe.webhook.ignored', { eventType: event.type, eventId: event.id });
@@ -44,53 +47,44 @@ class StripeWebhookService {
   static async handlePaymentIntentSucceeded(paymentIntent, eventId) {
     const paymentId = paymentIntent.metadata?.paymentId;
     if (!paymentId) {
-      return;
+      throw new Error('Payment provider event is missing payment metadata');
     }
-
-    const payment = await paymentRepository.updateById(paymentId, {
-      status: 'completed',
+    const payment = await paymentRepository.findById(paymentId);
+    if (!payment || !payment.merchant) throw new Error('Payment provider event requires manual reconciliation');
+    const currency = String(payment.currency).toUpperCase();
+    const minor = toMinorUnits(payment.amount, getCurrencyPrecision(currency), 'payment amount');
+    if (typeof paymentIntent.id !== 'string' || !paymentIntent.id
+      || String(paymentIntent.currency).toUpperCase() !== currency
+      || !Number.isSafeInteger(paymentIntent.amount_received)
+      || BigInt(paymentIntent.amount_received) !== minor
+      || (payment.stripePaymentIntentId && payment.stripePaymentIntentId !== paymentIntent.id)
+      || (payment.lastWebhookEventId && payment.status !== 'completed')) {
+      throw new Error('Payment provider event does not match the recorded payment');
+    }
+    await PaymentSettlementService.updateStatus(paymentId, 'completed', payment.merchant, {
       stripePaymentIntentId: paymentIntent.id,
       lastWebhookEventId: eventId,
       processedAt: new Date(),
-      paid_on: new Date(),
     });
-    if (payment) {
-      const invoice = await invoiceRepository.markPaidFromPayment(payment.invoice, payment.merchant, payment.merchant);
-      if (invoice) await AuditService.logDurably({ actorId: payment.merchant, action: 'invoice.paid', entityType: 'invoice', entityId: payment.invoice.toString(), metadata: { from: 'issued', to: 'paid', reason: 'Stripe payment completed' } });
-    }
   }
 
   static async handlePaymentIntentFailed(paymentIntent, eventId) {
     const paymentId = paymentIntent.metadata?.paymentId;
     if (!paymentId) {
-      return;
+      throw new Error('Payment provider event is missing payment metadata');
     }
-
-    await paymentRepository.updateById(paymentId, {
-      status: 'failed',
+    const payment = await paymentRepository.findById(paymentId);
+    if (!payment || !payment.merchant || payment.status === 'completed'
+      || (payment.stripePaymentIntentId && payment.stripePaymentIntentId !== paymentIntent.id)) {
+      throw new Error('Payment provider event requires manual reconciliation');
+    }
+    await PaymentSettlementService.updateStatus(paymentId, 'failed', payment.merchant, {
       stripePaymentIntentId: paymentIntent.id,
       lastWebhookEventId: eventId,
       processedAt: new Date(),
     });
   }
 
-  static async handleChargeRefunded(charge, eventId) {
-    const paymentIntentId = charge.payment_intent;
-    if (!paymentIntentId) {
-      return;
-    }
-
-    await paymentRepository.updateOne(
-      { stripePaymentIntentId: paymentIntentId },
-      {
-        $set: {
-          status: 'refunded',
-          refundedAt: new Date(),
-          lastWebhookEventId: eventId,
-        },
-      }
-    );
-  }
 }
 
 module.exports = StripeWebhookService;

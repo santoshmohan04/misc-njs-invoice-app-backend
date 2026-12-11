@@ -457,6 +457,13 @@ describe('All API Controllers & Routes (success & failure scenarios)', () => {
       const badSig = await request(app).post('/api/webhooks/stripe').set('stripe-signature', 'bad').send({});
       expect(badSig.status).toBe(400);
 
+      const refundError = new Error('Refund requires manual accounting reconciliation');
+      refundError.code = 'REFUND_RECONCILIATION_REQUIRED';
+      jest.spyOn(StripeWebhookService, 'constructEvent').mockReturnValueOnce({ id: 'evt_refund', type: 'charge.refunded' });
+      jest.spyOn(StripeWebhookService, 'processEvent').mockRejectedValueOnce(refundError);
+      const refund = await request(app).post('/api/webhooks/stripe').set('stripe-signature', 'sig_refund').send({});
+      expect(refund.status).toBe(503);
+
       process.env.STRIPE_WEBHOOK_SECRET = origSecret;
     });
   });

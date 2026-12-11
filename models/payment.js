@@ -13,7 +13,7 @@ const PaymentSchema = new Schema({
         type: Schema.ObjectId,
         ref: 'Invoice',
         required: true,
-        unique: true,
+        index: true,
     },
     status: {
         type: String,
@@ -62,7 +62,6 @@ const PaymentSchema = new Schema({
     stripePaymentIntentId: {
         type: String,
         required: false,
-        index: true,
     },
     lastWebhookEventId: {
         type: String,
@@ -77,11 +76,22 @@ const PaymentSchema = new Schema({
         type: Date,
         required: false,
     },
+    idempotencyKey: { type: String, maxlength: 128 },
+    requestHash: { type: String, select: false },
 
 }, { timestamps: true })
 
 PaymentSchema.index({ merchant: 1, createdAt: -1 });
 PaymentSchema.index({ status: 1, createdAt: -1 });
+PaymentSchema.index({ merchant: 1, idempotencyKey: 1 }, {
+    unique: true,
+    partialFilterExpression: { idempotencyKey: { $type: 'string' } },
+});
+PaymentSchema.index({ stripePaymentIntentId: 1 }, {
+    name: 'unique_stripe_payment_intent',
+    unique: true,
+    partialFilterExpression: { stripePaymentIntentId: { $type: 'string' } },
+});
 
 PaymentSchema.methods.toJSON = function () {
     const item = this;

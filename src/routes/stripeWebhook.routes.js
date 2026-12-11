@@ -22,7 +22,8 @@ router.post('/stripe', async (req, res) => {
     });
   } catch (error) {
     Logger.error('stripe.webhook.error', { error: error.message });
-    return res.status(400).json({ success: false, message: `Webhook Error: ${error.message}` });
+    const status = error.code === 'REFUND_RECONCILIATION_REQUIRED' ? 503 : 400;
+    return res.status(status).json({ success: false, message: `Webhook Error: ${error.message}` });
   }
 });
 

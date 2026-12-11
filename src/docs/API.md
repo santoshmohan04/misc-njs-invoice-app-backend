@@ -26,6 +26,14 @@ Or in custom headers for backward compatibility:
 x-auth: <your_jwt_token>
 ```
 
+Canonical `/api/...` endpoints and their legacy aliases share the same general
+per-IP rate-limit counter. Route-specific authentication and recovery limits
+continue to apply independently.
+
+Stripe `charge.refunded` webhooks return 503 until refund accounting is
+implemented. They are not recorded as processed; operators must reconcile them
+manually, and the sender may retry.
+
 ## Response Format
 All responses follow a consistent format:
 ```json
