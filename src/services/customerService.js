@@ -190,11 +190,12 @@ class CustomerService {
         return createErrorResponse('Customer not found', 404);
       }
 
-      // Check if customer has any unpaid invoices
+      // Check if customer has any active unpaid invoices (exclude paid, void, and archived)
       const invoiceRepository = require('../repositories/invoiceRepository');
       const unpaidInvoices = await invoiceRepository.find({
+        merchant: merchantId,
         customer: customerId,
-        payment: { $exists: false }
+        status: { $nin: ['paid', 'void', 'archived'] },
       });
 
       if (unpaidInvoices.length > 0) {

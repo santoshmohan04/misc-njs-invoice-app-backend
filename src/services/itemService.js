@@ -161,11 +161,12 @@ class ItemService {
         return createErrorResponse('Item not found', 404);
       }
 
-      // Check if item is used in any invoices
+      // Check if item is used in any active (non-void, non-archived) invoices
       const invoiceRepository = require('../repositories/invoiceRepository');
       const invoicesWithItem = await invoiceRepository.find({
         merchant: merchantId,
-        'items.item': itemId
+        'items.item': itemId,
+        status: { $nin: ['void', 'archived'] },
       });
 
       if (invoicesWithItem.length > 0) {

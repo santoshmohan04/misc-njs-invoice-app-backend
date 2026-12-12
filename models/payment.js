@@ -13,7 +13,7 @@ const PaymentSchema = new Schema({
         type: Schema.ObjectId,
         ref: 'Invoice',
         required: true,
-        unique: true,
+        index: true,
     },
     status: {
         type: String,
@@ -29,9 +29,14 @@ const PaymentSchema = new Schema({
             return value;
         }
     },
+    statusVersion: { type: Number, min: 0, default: 0 },
+    lastStatusRequest: {
+        expectedVersion: Number,
+        status: String,
+    },
+    lastStatusOrigin: String,
     amount: {
-        min: 0,
-        type: Number,
+        type: Schema.Types.Decimal128,
         required: false,
     },
     currency: {
@@ -50,24 +55,25 @@ const PaymentSchema = new Schema({
         default: Date.now
     },
     amount_paid: {
-        min: 0,
-        type: Number,
+        type: Schema.Types.Decimal128,
         required: true,
     },
     amount_due: {
-        min: 0,
-        type: Number,
+        type: Schema.Types.Decimal128,
         required: true,
     },
     stripePaymentIntentId: {
         type: String,
         required: false,
-        index: true,
     },
     lastWebhookEventId: {
         type: String,
         required: false,
         index: true,
+    },
+    lastWebhookEventType: {
+        type: String,
+        required: false,
     },
     processedAt: {
         type: Date,
@@ -77,16 +83,30 @@ const PaymentSchema = new Schema({
         type: Date,
         required: false,
     },
+    idempotencyKey: { type: String, maxlength: 128 },
+    requestHash: { type: String, select: false },
 
 }, { timestamps: true })
 
 PaymentSchema.index({ merchant: 1, createdAt: -1 });
 PaymentSchema.index({ status: 1, createdAt: -1 });
+PaymentSchema.index({ merchant: 1, idempotencyKey: 1 }, {
+    unique: true,
+    partialFilterExpression: { idempotencyKey: { $type: 'string' } },
+});
+PaymentSchema.index({ stripePaymentIntentId: 1 }, {
+    name: 'unique_stripe_payment_intent',
+    unique: true,
+    partialFilterExpression: { stripePaymentIntentId: { $type: 'string' } },
+});
 
 PaymentSchema.methods.toJSON = function () {
     const item = this;
     const itemObject = item.toObject();
-    return _.pick(itemObject, ["_id", "merchant", "invoice", "status", "amount", "currency", "method", "paid_on", "amount_paid", "amount_due", "stripePaymentIntentId", "processedAt", "refundedAt", "createdAt", "updatedAt"]);
+    for (const field of ['amount', 'amount_paid', 'amount_due']) {
+        if (itemObject[field] != null) itemObject[field] = itemObject[field].toString();
+    }
+    return _.pick(itemObject, ["_id", "merchant", "invoice", "status", "statusVersion", "amount", "currency", "method", "paid_on", "amount_paid", "amount_due", "stripePaymentIntentId", "processedAt", "refundedAt", "createdAt", "updatedAt"]);
 }
 
 const Payment = mongoose.model('Payment', PaymentSchema, 'payments')

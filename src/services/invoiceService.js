@@ -309,9 +309,11 @@ class InvoiceService {
           email: invoice.customer.email,
         } : null,
         total: invoice.total?.toString(),
+        amount_paid: invoice.amount_paid?.toString() ?? null,
+        amount_due: invoice.amount_due?.toString() ?? null,
         currency: invoice.currency || null,
         currencyPrecision: invoice.currencyPrecision ?? null,
-        payment: invoice.payment ? { status: invoice.payment.status, amountDue: invoice.payment.amount_due, amountPaid: invoice.payment.amount_paid, currency: invoice.payment.currency } : null,
+        payment: invoice.payment ? { status: invoice.payment.status, amountDue: invoice.payment.amount_due?.toString(), amountPaid: invoice.payment.amount_paid?.toString(), currency: invoice.payment.currency } : null,
         delivery: result.deliveries.get(String(invoice._id)) || null,
         createdAt: invoice.createdAt,
       }));
@@ -356,7 +358,7 @@ class InvoiceService {
         });
       }
       const allowed = {
-        draft: ['void', 'archived'],
+        draft: ['issued', 'void', 'archived'],
         issued: ['void', 'archived'],
         paid: ['archived'],
         void: ['archived'],
@@ -366,6 +368,13 @@ class InvoiceService {
         return createErrorResponse('Invoice status transition is not allowed', 409, {
           code: 'INVALID_INVOICE_TRANSITION', currentStatus: invoice.status, requestedStatus: targetStatus,
         });
+      }
+      if (targetStatus === 'issued' && !invoice.issuedSnapshot) {
+        const snapshot = invoice.snapshot || this.createLegacySnapshot(invoice);
+        const frozen = await invoiceRepository.freezeIssuedSnapshot(invoice._id, merchantId, snapshot, invoice.snapshot);
+        if (!frozen) {
+          return createErrorResponse('Invoice status changed; reload and retry', 409, { code: 'INVOICE_STATUS_CONFLICT' });
+        }
       }
       const updated = await invoiceRepository.transitionStatus(
         invoiceId, merchantId, invoice.status, targetStatus, actorId, reason
@@ -402,6 +411,9 @@ class InvoiceService {
 
     } catch (error) {
       Logger.error('Get invoice statistics failed', { error: error.message, merchantId });
+      if (error.code === 'ACCOUNTING_RECONCILIATION_REQUIRED') {
+        return createErrorResponse(error.message, 409, { code: error.code });
+      }
       return createErrorResponse('Failed to retrieve statistics', 500);
     }
   }
@@ -707,6 +719,9 @@ class InvoiceService {
       const transporter = nodemailer.createTransport({
         service: config.email.service,
         auth: { user: config.email.user, pass: config.email.pass },
+        connectionTimeout: 10000,
+        greetingTimeout: 10000,
+        socketTimeout: 15000,
       });
       const baseUrl = String(config.security.frontendUrl).replace(/\/$/, '');
       const recipient = snapshot.customer.email;

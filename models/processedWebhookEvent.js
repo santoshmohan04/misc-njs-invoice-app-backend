@@ -17,7 +17,6 @@ const ProcessedWebhookEventSchema = new Schema(
     processedAt: {
       type: Date,
       default: Date.now,
-      index: true,
     },
     payload: {
       type: Schema.Types.Mixed,

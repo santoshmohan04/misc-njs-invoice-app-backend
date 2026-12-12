@@ -1,6 +1,9 @@
 const Joi = require('joi');
 
 const objectIdSchema = Joi.string().pattern(/^[0-9a-fA-F]{24}$/).message('Invalid ObjectId format');
+const idParamSchema = Joi.object({
+  id: objectIdSchema.required(),
+}).unknown(false);
 
 const paginationSchema = Joi.object({
   limit: Joi.number().integer().min(1).max(200).default(50),
@@ -37,6 +40,7 @@ const reportQuerySchema = Joi.object({
 
 module.exports = {
   objectIdSchema,
+  idParamSchema,
   paginationSchema,
   sortSchema,
   dateFilterSchema,

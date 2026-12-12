@@ -362,7 +362,7 @@ const components = {
       required: ['invoice', 'amount'],
       properties: {
         invoice: { type: 'string', minLength: 24, maxLength: 24, example: '64a1b2c3d4e5f6a7b8c9d0e5' },
-        amount: { type: 'number', minimum: 0.01, example: 285.00 },
+        amount: { type: 'string', pattern: '^\\d+(\\.\\d+)?$', maxLength: 32, example: '285.00' },
         currency: { type: 'string', minLength: 3, maxLength: 3, default: 'USD', example: 'USD' },
         method: {
           type: 'string',
@@ -393,13 +393,14 @@ const components = {
     },
     PaymentStatusUpdateRequest: {
       type: 'object',
-      required: ['status'],
+      required: ['status', 'expectedVersion'],
       properties: {
         status: {
           type: 'string',
           enum: ['pending', 'completed', 'failed', 'cancelled'],
           example: 'completed',
         },
+        expectedVersion: { type: 'integer', minimum: 0, example: 0 },
       },
     },
     Payment: {
@@ -407,10 +408,13 @@ const components = {
       properties: {
         _id: { type: 'string', example: '64a1b2c3d4e5f6a7b8c9d0e4' },
         invoice: { type: 'string', example: '64a1b2c3d4e5f6a7b8c9d0e5' },
-        amount: { type: 'number', example: 285.00 },
+        amount: { type: 'string', example: '285.00' },
+        amount_paid: { type: 'string', example: '0' },
+        amount_due: { type: 'string', example: '285.00' },
         currency: { type: 'string', example: 'USD' },
         method: { type: 'string', example: 'card' },
         status: { type: 'string', example: 'pending' },
+        statusVersion: { type: 'integer', minimum: 0, example: 0 },
         merchant: { type: 'string', example: '64a1b2c3d4e5f6a7b8c9d0e1' },
         createdAt: { type: 'string', format: 'date-time' },
         updatedAt: { type: 'string', format: 'date-time' },
@@ -519,6 +523,7 @@ const swaggerOptions = {
   apis: [
     path.join(__dirname, '../controllers/*.js'),
     path.join(__dirname, '../routes/index.js'),
+    path.join(__dirname, '../routes/stripeWebhook.routes.js'),
   ],
 };
 

@@ -41,4 +41,28 @@ describe('AuthService', () => {
     expect(userRepository.addToken).toHaveBeenCalled();
     expect(refreshTokenRepository.createToken).toHaveBeenCalled();
   });
+
+  test('login returns 401 when credentials are invalid', async () => {
+    userRepository.findByCredentials.mockRejectedValue(new Error('Invalid email or password'));
+
+    const result = await AuthService.login('owner@example.com', 'wrong-password');
+
+    expect(result.success).toBe(false);
+    expect(result.statusCode).toBe(401);
+    expect(result.message).toBe('Invalid email or password');
+  });
+
+  test('login returns 500 without leaking database errors when token persistence fails', async () => {
+    userRepository.findByCredentials.mockResolvedValue(createMockUser());
+    userRepository.addToken.mockResolvedValue({});
+    refreshTokenRepository.createToken.mockRejectedValue(
+      new Error('E11000 duplicate key error collection: invoice-app.refresh_tokens index: token_1 dup key: { token: null }')
+    );
+
+    const result = await AuthService.login('owner@example.com', 'Secure123!');
+
+    expect(result.success).toBe(false);
+    expect(result.statusCode).toBe(500);
+    expect(result.message).toBe('Login failed');
+  });
 });

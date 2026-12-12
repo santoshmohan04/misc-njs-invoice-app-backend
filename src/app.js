@@ -36,6 +36,21 @@ if (config.security.trustProxy) {
 // Disable the X-Powered-By header to avoid advertising the server stack.
 app.disable('x-powered-by');
 
+const dropLegacyRefreshTokenIndex = async () => {
+  try {
+    const collections = await mongoose.connection.db.listCollections({ name: 'refresh_tokens' }).toArray();
+    if (!collections.length) return;
+    const refreshTokens = mongoose.connection.db.collection('refresh_tokens');
+    const indexes = await refreshTokens.indexes();
+    if (indexes.some((index) => index.name === 'token_1')) {
+      await refreshTokens.dropIndex('token_1');
+      Logger.info('Dropped legacy refresh_tokens.token_1 index');
+    }
+  } catch (error) {
+    Logger.warn('Failed to verify or drop legacy refresh_tokens.token_1 index', { error: error.message });
+  }
+};
+
 /**
  * Database Connection
  * Establishes connection to MongoDB
@@ -44,6 +59,7 @@ const connectDatabase = async () => {
   try {
     await mongoose.connect(config.database.url, config.database.options);
     Logger.info('MongoDB Connected successfully');
+    await dropLegacyRefreshTokenIndex();
   } catch (error) {
     Logger.error('MongoDB Connection Error', { error: error.message });
     process.exit(1);

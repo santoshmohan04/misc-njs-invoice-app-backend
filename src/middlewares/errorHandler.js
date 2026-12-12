@@ -20,7 +20,7 @@ const errorHandler = (err, req, res, next) => {
   Logger.logError(err, req);
 
   // Mongoose validation error
-  if (err.name === 'ValidationError') {
+  if (err.name === 'ValidationError' && !(err instanceof AppError) && err.errors) {
     const errors = Object.values(err.errors).map(e => e.message);
     return sendError(res, 'Validation failed', 400, errors);
   }

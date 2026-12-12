@@ -74,6 +74,8 @@ const InvoiceSchema = new Schema({
         type: Schema.Types.Decimal128,
         required: true,
     },
+    amount_paid: { type: Schema.Types.Decimal128, default: '0' },
+    amount_due: { type: Schema.Types.Decimal128 },
     currency: { type: String, required: true, uppercase: true, minlength: 3, maxlength: 3, default: 'USD' },
     currencyPrecision: { type: Number, required: true, min: 0, max: 4, default: 2 },
     status: {
@@ -93,10 +95,16 @@ const InvoiceSchema = new Schema({
         changedAt: { type: Date, required: true, default: Date.now },
     }],
     archivedAt: { type: Date, default: null },
+    archivedReversalOutstanding: { type: Boolean, default: false },
     voidedAt: { type: Date, default: null },
     createIdempotencyKey: { type: String, select: false },
     createRequestHash: { type: String, select: false },
 })
+
+InvoiceSchema.pre('validate', function (next) {
+    if (this.isNew && this.amount_due == null && this.total != null) this.amount_due = this.total;
+    next();
+});
 
 InvoiceSchema.index({ merchant: 1, number: 1 }, { unique: true, name: 'merchant_1_number_1' });
 InvoiceSchema.index({ merchant: 1, createdAt: -1, _id: -1 }, { name: 'merchant_createdAt_id_desc' });
@@ -113,10 +121,17 @@ InvoiceSchema.virtual('payment', {
     justOne: true,
 });
 
+InvoiceSchema.virtual('payments', {
+    ref: Payment,
+    localField: '_id',
+    foreignField: 'invoice',
+    justOne: false,
+});
+
 InvoiceSchema.methods.toJSON = function () {
     const invoiceObject = this.toObject({ virtuals: true });
     const decimalToString = (value) => (value == null ? null : value.toString());
-    for (const field of ['subtotal', 'discount', 'tax', 'total']) {
+    for (const field of ['subtotal', 'discount', 'tax', 'total', 'amount_paid', 'amount_due']) {
         invoiceObject[field] = decimalToString(invoiceObject[field]);
     }
     invoiceObject.items = (invoiceObject.items || []).map((line) => ({
@@ -129,8 +144,8 @@ InvoiceSchema.methods.toJSON = function () {
     }));
     return _.pick(invoiceObject, [
         '_id', 'number', 'customer', 'issued', 'due', 'items', 'subtotal', 'discount', 'tax', 'total',
-        'currency', 'currencyPrecision', 'status', 'snapshot', 'issuedSnapshot', 'payment', 'createdAt', 'updatedAt',
-        'statusHistory', 'archivedAt', 'voidedAt',
+        'currency', 'currencyPrecision', 'status', 'amount_paid', 'amount_due', 'snapshot', 'issuedSnapshot', 'payment', 'payments', 'createdAt', 'updatedAt',
+        'statusHistory', 'archivedAt', 'archivedReversalOutstanding', 'voidedAt',
     ]);
 }
 

@@ -123,9 +123,6 @@ UserSchema.virtual('isLocked').get(function() {
     return !!(this.lockUntil && this.lockUntil > Date.now());
 });
 
-// Index for email lookups
-UserSchema.index({ email: 1 });
-
 // Instance method to return user object without sensitive data
 UserSchema.methods.toJSON = function () {
     const user = this;

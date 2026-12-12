@@ -62,7 +62,8 @@ const idempotencyKeySchema = Joi.string()
   .trim()
   .min(8)
   .max(128)
-  .pattern(/^[A-Za-z0-9._:-]+$/);
+  .pattern(/^[A-Za-z0-9._:-]+$/)
+  .required();
 
 const listQuerySchema = Joi.object({
   page: Joi.number().integer().min(1).max(MAX_INVOICE_PAGE).optional(),
@@ -90,7 +91,7 @@ const listQuerySchema = Joi.object({
 });
 
 const statusTransitionSchema = Joi.object({
-  status: Joi.string().valid('void', 'archived').required(),
+  status: Joi.string().valid('issued', 'void', 'archived').required(),
   reason: Joi.string().trim().max(500).allow('').default(''),
 }).unknown(false);
 

@@ -50,7 +50,13 @@ const run = async () => {
     const normalized = user.email.trim().toLowerCase();
     if (normalized !== user.email) await users.updateOne({ _id: user._id }, { $set: { email: normalized } });
   }
-  await db.collection('auth_action_tokens').createIndex({ tokenHash: 1 }, { unique: true, name: 'auth_action_token_hash_unique' });
+  const actionTokenIndexes = await db.collection('auth_action_tokens').indexes().catch(() => []);
+  const hasActionTokenHashIndex = actionTokenIndexes.some(
+    (index) => index.unique && index.key && index.key.tokenHash === 1
+  );
+  if (!hasActionTokenHashIndex) {
+    await db.collection('auth_action_tokens').createIndex({ tokenHash: 1 }, { unique: true, name: 'auth_action_token_hash_unique' });
+  }
   console.log('Refresh-token storage migration completed.');
 };
 

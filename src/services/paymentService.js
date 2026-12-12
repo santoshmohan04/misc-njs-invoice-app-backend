@@ -4,11 +4,22 @@
  */
 
 const paymentRepository = require('../repositories/paymentRepository');
-const invoiceRepository = require('../repositories/invoiceRepository');
 const { createSuccessResponse, createErrorResponse } = require('../helpers/responseHelper');
 const Logger = require('../utils/logger');
 const AuditService = require('./auditService');
 const { getCurrencyPrecision, toMinorUnits } = require('../utils/money');
+const { PaymentSettlementService, SettlementError } = require('./paymentSettlementService');
+const { idempotencyKeySchema } = require('../validations/invoiceValidations');
+
+const settlementError = (error) => {
+  if (error instanceof SettlementError) {
+    return createErrorResponse(error.message, error.statusCode, { code: error.code });
+  }
+  if (error.code === 20 || /Transaction numbers are only allowed|replica set/i.test(error.message)) {
+    return createErrorResponse('Payment settlement requires MongoDB transactions', 503, { code: 'TRANSACTIONS_REQUIRED' });
+  }
+  return createErrorResponse('Payment accounting failed', 503, { code: 'PAYMENT_ACCOUNTING_FAILED' });
+};
 
 class PaymentService {
   /**
@@ -17,47 +28,14 @@ class PaymentService {
    * @param {string} merchantId - Merchant ID
    * @returns {Promise<Object>} Payment creation result
    */
-  static async create(paymentData, merchantId) {
+  static async create(paymentData, merchantId, idempotencyKey) {
     try {
       Logger.info('Payment creation attempt', { merchantId, invoiceId: paymentData.invoice });
-
-      // Validate invoice exists and belongs to merchant
-      const invoice = await invoiceRepository.findOne({
-        _id: paymentData.invoice,
-        merchant: merchantId
-      });
-
-      if (!invoice) {
-        return createErrorResponse('Invoice not found', 404);
+      const { error: keyError, value: key } = idempotencyKeySchema.validate(idempotencyKey);
+      if (keyError) {
+        return createErrorResponse('A valid Idempotency-Key header is required', 400, { code: 'INVALID_IDEMPOTENCY_KEY' });
       }
-      if (paymentData.status === 'completed' && invoice.status !== 'issued') {
-        return createErrorResponse('Only issued invoices can be marked paid', 409, { code: 'INVOICE_NOT_ISSUED' });
-      }
-
-      // Check if payment already exists for this invoice
-      const existingPayment = await paymentRepository.findByInvoice(paymentData.invoice);
-      if (existingPayment) {
-        return createErrorResponse('Payment already exists for this invoice', 409);
-      }
-
-      // Set merchant ID and status
-      paymentData.merchant = merchantId;
-      paymentData.status = paymentData.status || 'pending';
-      const invoiceTotal = Number(invoice.total.toString());
-      if (paymentData.currency && String(paymentData.currency).toUpperCase() !== String(invoice.currency || 'USD').toUpperCase()) {
-        return createErrorResponse('Payment currency must match invoice currency', 400);
-      }
-      paymentData.currency = String(invoice.currency || paymentData.currency || 'USD').toUpperCase();
-      paymentData.amount = paymentData.amount ?? invoiceTotal;
-      paymentData.amount_due = invoiceTotal;
-      paymentData.amount_paid = paymentData.amount_paid ?? 0;
-      if (paymentData.status === 'completed') paymentData.paid_on = new Date();
-
-      const payment = await paymentRepository.create(paymentData);
-      if (payment.status === 'completed') {
-        const paidInvoice = await invoiceRepository.markPaidFromPayment(invoice._id, merchantId, merchantId);
-        if (paidInvoice) await AuditService.logDurably({ actorId: merchantId, action: 'invoice.paid', entityType: 'invoice', entityId: invoice._id.toString(), metadata: { from: 'issued', to: 'paid', reason: 'Payment completed' } });
-      }
+      const payment = await PaymentSettlementService.create(paymentData, merchantId, key);
 
       await AuditService.log({
         actorId: merchantId,
@@ -77,7 +55,7 @@ class PaymentService {
         merchantId,
         paymentData
       });
-      return createErrorResponse('Payment creation failed', 400);
+      return settlementError(error);
     }
   }
 
@@ -139,7 +117,7 @@ class PaymentService {
    * @param {string} merchantId - Merchant ID
    * @returns {Promise<Object>} Update result
    */
-  static async updateStatus(paymentId, status, merchantId) {
+  static async updateStatus(paymentId, status, merchantId, expectedVersion) {
     try {
       Logger.info('Payment status update attempt', { paymentId, merchantId, status });
 
@@ -148,32 +126,11 @@ class PaymentService {
       if (!validStatuses.includes(status)) {
         return createErrorResponse('Invalid payment status', 400);
       }
-
-      // Check if payment exists and belongs to merchant
-      const payment = await paymentRepository.findOne({
-        _id: paymentId,
-        merchant: merchantId
-      });
-
-      if (!payment) {
-        return createErrorResponse('Payment not found', 404);
+      if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 0) {
+        return createErrorResponse('A valid expectedVersion is required', 400, { code: 'INVALID_STATUS_VERSION' });
       }
 
-      if (status === 'completed') {
-        const invoice = await invoiceRepository.findByIdAndMerchant(payment.invoice, merchantId);
-        if (!invoice || invoice.status !== 'issued') {
-          return createErrorResponse('Only issued invoices can be marked paid', 409, { code: 'INVOICE_NOT_ISSUED' });
-        }
-      }
-
-      const updatedPayment = await paymentRepository.updateById(paymentId, { status, ...(status === 'completed' ? { paid_on: new Date() } : {}) }, {
-        new: true,
-        runValidators: true
-      });
-      if (status === 'completed') {
-        const paidInvoice = await invoiceRepository.markPaidFromPayment(payment.invoice, merchantId, merchantId);
-        if (paidInvoice) await AuditService.logDurably({ actorId: merchantId, action: 'invoice.paid', entityType: 'invoice', entityId: payment.invoice.toString(), metadata: { from: 'issued', to: 'paid', reason: 'Payment completed' } });
-      }
+      const updatedPayment = await PaymentSettlementService.updateStatus(paymentId, status, merchantId, expectedVersion);
 
       await AuditService.log({
         actorId: merchantId,
@@ -194,7 +151,7 @@ class PaymentService {
         merchantId,
         status
       });
-      return createErrorResponse('Payment status update failed', 400);
+      return settlementError(error);
     }
   }
 
@@ -206,7 +163,6 @@ class PaymentService {
    * @returns {Promise<Object>} Payment processing result
    */
   static async processPayment(paymentId, paymentMethod, merchantId) {
-    let providerSucceeded = false;
     try {
       Logger.info('Payment processing attempt', { paymentId, merchantId });
 
@@ -228,69 +184,12 @@ class PaymentService {
         return createErrorResponse('Payment already completed', 400);
       }
 
-      // Process payment with Stripe
-      const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY);
-
       const precision = getCurrencyPrecision(String(payment.currency || 'USD').toUpperCase());
       const amountMinor = toMinorUnits(payment.amount, precision, 'payment amount');
       if (amountMinor > BigInt(Number.MAX_SAFE_INTEGER)) {
         return createErrorResponse('Payment amount exceeds the supported provider range', 400);
       }
-      const paymentIntent = await stripe.paymentIntents.create({
-        amount: Number(amountMinor),
-        currency: String(payment.currency || 'USD').toLowerCase(),
-        payment_method: paymentMethod.id,
-        confirmation_method: 'manual',
-        confirm: true,
-        metadata: {
-          paymentId: payment._id.toString(),
-          invoiceId: payment.invoice._id.toString()
-        }
-      });
-      providerSucceeded = paymentIntent.status === 'succeeded';
-
-      // Update payment status based on Stripe result
-      let newStatus = 'failed';
-      if (paymentIntent.status === 'succeeded') {
-        newStatus = 'completed';
-      } else if (paymentIntent.status === 'requires_payment_method') {
-        newStatus = 'failed';
-      }
-
-      const updatedPayment = await paymentRepository.updateById(paymentId, {
-        status: newStatus,
-        stripePaymentIntentId: paymentIntent.id,
-        processedAt: new Date(),
-        ...(newStatus === 'completed' ? { paid_on: new Date() } : {})
-      }, { new: true });
-      if (newStatus === 'completed') {
-        const invoiceId = payment.invoice._id || payment.invoice;
-        const paidInvoice = await invoiceRepository.markPaidFromPayment(invoiceId, merchantId, merchantId);
-        if (paidInvoice) await AuditService.logDurably({ actorId: merchantId, action: 'invoice.paid', entityType: 'invoice', entityId: String(invoiceId), metadata: { from: 'issued', to: 'paid', reason: 'Payment completed' } });
-      }
-
-      await AuditService.log({
-        actorId: merchantId,
-        action: 'payment.process',
-        entityType: 'payment',
-        entityId: paymentId,
-        metadata: {
-          status: newStatus,
-          stripePaymentIntentId: paymentIntent.id,
-        },
-      });
-
-      Logger.info('Payment processed', {
-        paymentId,
-        merchantId,
-        status: newStatus,
-        stripePaymentIntentId: paymentIntent.id
-      });
-
-      return createSuccessResponse({
-        payment: updatedPayment,
-        stripePaymentIntent: paymentIntent
-      }, `Payment ${newStatus}`);
+      return createErrorResponse('Provider processing is unavailable until payment reservation is supported', 503, { code: 'PROVIDER_PROCESSING_UNAVAILABLE' });
 
     } catch (error) {
       Logger.error('Payment processing failed', {
@@ -299,13 +198,7 @@ class PaymentService {
         merchantId
       });
 
-      if (providerSucceeded) {
-        return createErrorResponse('Payment provider succeeded; local confirmation is pending', 503, { code: 'PAYMENT_CONFIRMATION_PENDING' });
-      }
-
-      await paymentRepository.updateById(paymentId, { status: 'failed' });
-
-      return createErrorResponse('Payment processing failed', 400);
+      return createErrorResponse('Payment processing failed', 500);
     }
   }
 
@@ -326,6 +219,9 @@ class PaymentService {
 
     } catch (error) {
       Logger.error('Get payment statistics failed', { error: error.message, merchantId });
+      if (error.code === 'ACCOUNTING_RECONCILIATION_REQUIRED') {
+        return createErrorResponse(error.message, 409, { code: error.code });
+      }
       return createErrorResponse('Failed to retrieve statistics', 500);
     }
   }

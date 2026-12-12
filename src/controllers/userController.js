@@ -120,7 +120,7 @@ router.post('/register', registrationRateLimiter, validate(registerSchema), asyn
     maxAge: config.jwt.refreshExpirationMs,
   });
 
-  sendSuccess(res, result.data, result.message, result.statusCode);
+  sendSuccess(res, result.data, result.message, 201);
 }));
 
 /**

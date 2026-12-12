@@ -13,10 +13,10 @@ const createSchema = Joi.object({
       'string.hex': 'Invoice ID must be a valid ObjectId'
     }),
 
-  amount: Joi.number().min(0.01).precision(2).required()
+  amount: Joi.string().max(32).pattern(/^\d+(?:\.\d+)?$/).required()
     .messages({
-      'number.base': 'Amount must be a number',
-      'number.min': 'Amount must be greater than 0'
+      'string.base': 'Amount must be a decimal string',
+      'string.pattern.base': 'Amount must be a non-negative decimal string'
     }),
 
   currency: Joi.string().trim().length(3).uppercase().optional()
@@ -55,7 +55,8 @@ const updateStatusSchema = Joi.object({
     .messages({
       'any.only': 'Status must be one of: pending, completed, failed, cancelled',
       'string.empty': 'Status is required'
-    })
+    }),
+  expectedVersion: Joi.number().integer().min(0).max(Number.MAX_SAFE_INTEGER).required(),
 });
 
 // Legacy schemas for backward compatibility

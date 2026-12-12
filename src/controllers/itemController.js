@@ -16,6 +16,7 @@ const asyncHandler = require('../helpers/asyncHandler');
 
 // Validation schemas
 const { createSchema, updateSchema } = require('../validations/itemValidations');
+const { idParamSchema } = require('../validations/commonValidations');
 const {
   itemListQuerySchema,
   itemSearchQuerySchema,
@@ -188,7 +189,7 @@ router.get('/search', authenticate, validate(itemSearchQuerySchema, 'query'), as
  *       500:
  *         $ref: '#/components/responses/ServerError'
  */
-router.get('/:id', authenticate, asyncHandler(async (req, res) => {
+router.get('/:id', authenticate, validate(idParamSchema, 'params'), asyncHandler(async (req, res) => {
   const result = await ItemService.getById(req.params.id, req.user._id);
 
   if (!result.success) {
@@ -237,7 +238,7 @@ router.get('/:id', authenticate, asyncHandler(async (req, res) => {
  *       500:
  *         $ref: '#/components/responses/ServerError'
  */
-router.put('/:id', authenticate, validate(updateSchema), asyncHandler(async (req, res) => {
+router.put('/:id', authenticate, validate(idParamSchema, 'params'), validate(updateSchema), asyncHandler(async (req, res) => {
   const updateData = {
     name: req.body.name,
     description: req.body.description,
@@ -282,7 +283,7 @@ router.put('/:id', authenticate, validate(updateSchema), asyncHandler(async (req
  *       500:
  *         $ref: '#/components/responses/ServerError'
  */
-router.delete('/:id', authenticate, asyncHandler(async (req, res) => {
+router.delete('/:id', authenticate, validate(idParamSchema, 'params'), asyncHandler(async (req, res) => {
   const result = await ItemService.delete(req.params.id, req.user._id);
 
   if (!result.success) {
