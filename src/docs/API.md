@@ -1,5 +1,9 @@
 # Invoice Management API Documentation
 
+For the app-facing endpoint index, recommended React Native request flows, and
+mobile integration checklist, see
+[`REACT_NATIVE_API_FLOW_GUIDE.md`](REACT_NATIVE_API_FLOW_GUIDE.md).
+
 ## Overview
 This API provides comprehensive invoice management functionality including user authentication, customer management, item catalog, invoice creation, and payment processing.
 
