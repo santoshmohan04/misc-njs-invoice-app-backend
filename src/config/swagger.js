@@ -17,8 +17,8 @@ const apiInfo = {
   title: 'Invoice App API',
   description:
     'REST API for the Invoice App backend. Supports merchant registration, ' +
-    'customer management, item catalogue, invoice generation, and payment ' +
-    'processing via Stripe. All protected endpoints require a JWT Bearer token.',
+    'customer management, item catalogue, invoice generation, payment record ' +
+    'management, and signed Stripe webhook settlement. All protected endpoints require a JWT Bearer token.',
   version: '1.0.0',
   contact: {
     name: 'Invoice App Support',
@@ -50,38 +50,50 @@ const components = {
     // -----------------------------------------------------------------------
     SuccessResponse: {
       type: 'object',
+      required: ['success', 'message', 'data', 'statusCode', 'meta'],
       properties: {
         success: { type: 'boolean', example: true },
         message: { type: 'string', example: 'Operation successful' },
-        data: { type: 'object' },
+        data: { type: 'object', nullable: true },
+        statusCode: { type: 'integer', description: 'HTTP response status code' },
+        meta: { $ref: '#/components/schemas/ResponseMeta' },
       },
     },
     ErrorResponse: {
       type: 'object',
+      required: ['success', 'code', 'message', 'statusCode', 'meta'],
       properties: {
         success: { type: 'boolean', example: false },
         code: { type: 'string', example: 'INVOICE_NOT_FOUND' },
         message: { type: 'string', example: 'An error occurred' },
         errors: { oneOf: [{ type: 'array', items: {} }, { type: 'object', additionalProperties: true }] },
-        meta: { type: 'object', properties: { correlationId: { type: 'string' } } },
+        statusCode: { type: 'integer', example: 404 },
+        meta: { $ref: '#/components/schemas/ResponseMeta' },
       },
     },
     ValidationErrorResponse: {
       type: 'object',
+      required: ['success', 'code', 'message', 'errors', 'statusCode', 'meta'],
       properties: {
         success: { type: 'boolean', example: false },
+        code: { type: 'string', example: 'HTTP_400' },
         message: { type: 'string', example: 'Validation failed' },
         errors: {
           type: 'array',
-          items: {
-            type: 'object',
-            properties: {
-              field: { type: 'string' },
-              message: { type: 'string' },
-            },
-          },
+          items: { type: 'string' },
         },
+        statusCode: { type: 'integer', example: 400 },
+        meta: { $ref: '#/components/schemas/ResponseMeta' },
       },
+    },
+    ResponseMeta: {
+      type: 'object',
+      required: ['timestamp', 'correlationId'],
+      properties: {
+        timestamp: { type: 'string', format: 'date-time' },
+        correlationId: { type: 'string', nullable: true },
+      },
+      additionalProperties: true,
     },
     // -----------------------------------------------------------------------
     // User / Auth
@@ -346,10 +358,21 @@ const components = {
         status: { type: 'string', enum: ['draft', 'issued', 'paid', 'void', 'archived'] },
         snapshot: { $ref: '#/components/schemas/InvoiceSnapshot' },
         issuedSnapshot: { $ref: '#/components/schemas/InvoiceSnapshot' },
+        amount_paid: { type: 'string', example: '50.00' },
+        amount_due: { type: 'string', example: '257.80' },
+        payment: {
+          allOf: [{ $ref: '#/components/schemas/Payment' }],
+          nullable: true,
+          description: 'Legacy singular payment virtual; use payments or the paginated invoice payment history endpoint for full history.',
+        },
+        payments: {
+          type: 'array',
+          items: { $ref: '#/components/schemas/Payment' },
+          description: 'Unpaginated payment collection populated by invoice detail.',
+        },
         statusHistory: { type: 'array', items: { type: 'object' } },
         archivedAt: { type: 'string', format: 'date-time', nullable: true },
         voidedAt: { type: 'string', format: 'date-time', nullable: true },
-        merchant: { type: 'string', example: '64a1b2c3d4e5f6a7b8c9d0e1' },
         createdAt: { type: 'string', format: 'date-time' },
         updatedAt: { type: 'string', format: 'date-time' },
       },
@@ -364,7 +387,13 @@ const components = {
       properties: {
         invoice: { type: 'string', minLength: 24, maxLength: 24, example: '64a1b2c3d4e5f6a7b8c9d0e5' },
         amount: { type: 'string', pattern: '^\\d+(\\.\\d+)?$', maxLength: 32, example: '285.00' },
-        currency: { type: 'string', minLength: 3, maxLength: 3, default: 'USD', example: 'USD' },
+        currency: {
+          type: 'string',
+          minLength: 3,
+          maxLength: 3,
+          example: 'USD',
+          description: 'Optional. If omitted, the invoice currency is used; if supplied, it must match the invoice.',
+        },
         method: {
           type: 'string',
           enum: ['card', 'bank_transfer', 'cash', 'check'],
@@ -406,11 +435,68 @@ const components = {
         reason: { type: 'string', maxLength: 500, description: 'Required when reversing a completed manual payment.' },
       },
     },
+    PaymentInvoice: {
+      type: 'object',
+      description: 'Invoice document populated on payment detail and list reads. Related customer and item references may remain IDs.',
+      properties: {
+        _id: { type: 'string', example: '64a1b2c3d4e5f6a7b8c9d0e5' },
+        number: { type: 'string', example: 'INV-000001' },
+        customer: {
+          oneOf: [
+            { type: 'string', example: '64a1b2c3d4e5f6a7b8c9d0e2' },
+            { $ref: '#/components/schemas/Customer' },
+          ],
+        },
+        issued: { type: 'string', format: 'date-time' },
+        due: { type: 'string', format: 'date-time' },
+        items: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              item: {
+                oneOf: [
+                  { type: 'string', example: '64a1b2c3d4e5f6a7b8c9d0e3' },
+                  { type: 'object', additionalProperties: true },
+                ],
+              },
+              quantity: { type: 'integer', example: 2 },
+              unitPrice: { type: 'string', example: '150.00' },
+              subtotal: { type: 'string', example: '300.00' },
+              discount: { type: 'string', example: '0.00' },
+              taxableAmount: { type: 'string', example: '300.00' },
+              taxRateBps: { type: 'integer', example: 0 },
+              taxAmount: { type: 'string', example: '0.00' },
+              descriptionSnapshot: { type: 'string' },
+            },
+            additionalProperties: true,
+          },
+        },
+        subtotal: { type: 'string', example: '300.00' },
+        discount: { type: 'string', example: '15.00' },
+        tax: { type: 'string', example: '22.80' },
+        total: { type: 'string', example: '307.80' },
+        currency: { type: 'string', example: 'USD' },
+        currencyPrecision: { type: 'integer', example: 2 },
+        status: { type: 'string', enum: ['draft', 'issued', 'paid', 'void', 'archived'] },
+        amount_paid: { type: 'string', example: '50.00' },
+        amount_due: { type: 'string', example: '257.80' },
+        snapshot: { $ref: '#/components/schemas/InvoiceSnapshot' },
+        issuedSnapshot: { $ref: '#/components/schemas/InvoiceSnapshot' },
+      },
+      additionalProperties: true,
+    },
     Payment: {
       type: 'object',
       properties: {
         _id: { type: 'string', example: '64a1b2c3d4e5f6a7b8c9d0e4' },
-        invoice: { type: 'string', example: '64a1b2c3d4e5f6a7b8c9d0e5' },
+        invoice: {
+          oneOf: [
+            { type: 'string', example: '64a1b2c3d4e5f6a7b8c9d0e5' },
+            { $ref: '#/components/schemas/PaymentInvoice' },
+          ],
+          description: 'An invoice ID on create and status-update responses; a populated invoice object on detail and paginated read responses.',
+        },
         amount: { type: 'string', example: '285.00' },
         amount_paid: { type: 'string', example: '0' },
         amount_due: { type: 'string', example: '285.00' },
@@ -425,6 +511,16 @@ const components = {
     },
     PaymentPage: {
       type: 'object',
+      required: ['payments', 'page', 'limit', 'totalItems', 'totalPages', 'hasNextPage', 'hasPreviousPage'],
+      example: {
+        payments: [],
+        page: 1,
+        limit: 50,
+        totalItems: 0,
+        totalPages: 0,
+        hasNextPage: false,
+        hasPreviousPage: false,
+      },
       properties: {
         payments: { type: 'array', items: { $ref: '#/components/schemas/Payment' } },
         page: { type: 'integer', minimum: 1 },
@@ -499,7 +595,14 @@ const components = {
       content: {
         'application/json': {
           schema: { $ref: '#/components/schemas/ErrorResponse' },
-          example: { success: false, message: 'Authentication required' },
+          example: {
+            success: false,
+            code: 'AUTHENTICATION_REQUIRED',
+            message: 'Access denied. No token provided.',
+            errors: { code: 'AUTHENTICATION_REQUIRED' },
+            statusCode: 401,
+            meta: { timestamp: '2026-12-14T00:00:00.000Z', correlationId: null },
+          },
         },
       },
     },
@@ -508,7 +611,13 @@ const components = {
       content: {
         'application/json': {
           schema: { $ref: '#/components/schemas/ErrorResponse' },
-          example: { success: false, message: 'Resource not found' },
+          example: {
+            success: false,
+            code: 'HTTP_404',
+            message: 'Resource not found',
+            statusCode: 404,
+            meta: { timestamp: '2026-12-14T00:00:00.000Z', correlationId: null },
+          },
         },
       },
     },
@@ -517,6 +626,14 @@ const components = {
       content: {
         'application/json': {
           schema: { $ref: '#/components/schemas/ValidationErrorResponse' },
+          example: {
+            success: false,
+            code: 'HTTP_400',
+            message: 'Validation failed',
+            errors: ['"amount" must be a decimal string'],
+            statusCode: 400,
+            meta: { timestamp: '2026-12-14T00:00:00.000Z', correlationId: null },
+          },
         },
       },
     },
@@ -525,7 +642,13 @@ const components = {
       content: {
         'application/json': {
           schema: { $ref: '#/components/schemas/ErrorResponse' },
-          example: { success: false, message: 'Internal server error' },
+          example: {
+            success: false,
+            code: 'HTTP_500',
+            message: 'Internal server error',
+            statusCode: 500,
+            meta: { timestamp: '2026-12-14T00:00:00.000Z', correlationId: null },
+          },
         },
       },
     },

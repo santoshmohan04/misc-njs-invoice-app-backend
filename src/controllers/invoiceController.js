@@ -376,7 +376,7 @@ router.get(
  *   get:
  *     tags: [Invoices]
  *     summary: Get invoice detail
- *     description: Returns a full tenant-scoped invoice and its stored snapshots.
+ *     description: Returns a full tenant-scoped invoice, including persisted paid/due totals, a legacy singular payment virtual, and the unpaginated payments virtual. Use the invoice payment history endpoint for paginated history.
  *     security: [{ bearerAuth: [] }]
  *     parameters:
  *       - in: path
@@ -384,8 +384,24 @@ router.get(
  *         required: true
  *         schema: { type: string, pattern: '^[0-9a-fA-F]{24}$' }
  *     responses:
- *       200: { description: Invoice detail }
- *       404: { description: Invoice not found }
+ *       200:
+ *         description: Invoice detail retrieved
+ *         content:
+ *           application/json:
+ *             schema:
+ *               allOf:
+ *                 - $ref: '#/components/schemas/SuccessResponse'
+ *                 - type: object
+ *                   properties:
+ *                     data:
+ *                       type: object
+ *                       properties:
+ *                         invoice:
+ *                           $ref: '#/components/schemas/Invoice'
+ *       400: { $ref: '#/components/responses/ValidationError' }
+ *       401: { $ref: '#/components/responses/UnauthorizedError' }
+ *       404: { $ref: '#/components/responses/NotFoundError' }
+ *       500: { $ref: '#/components/responses/ServerError' }
  */
 router.get('/:invoiceId', authenticate, validate(invoiceIdSchema, 'params'), asyncHandler(async (req, res) => {
   const result = await InvoiceService.getById(req.params.invoiceId, req.user._id);

@@ -75,7 +75,13 @@ const { sendSuccess, sendError } = require('../helpers/responseHelper');
  *                         payment:
  *                           $ref: '#/components/schemas/Payment'
  *       400:
- *         $ref: '#/components/responses/ValidationError'
+ *         description: Request validation failed or Idempotency-Key is missing or invalid
+ *         content:
+ *           application/json:
+ *             schema:
+ *               oneOf:
+ *                 - $ref: '#/components/schemas/ValidationErrorResponse'
+ *                 - $ref: '#/components/schemas/ErrorResponse'
  *       401:
  *         $ref: '#/components/responses/UnauthorizedError'
  *       409:
@@ -135,6 +141,8 @@ router.post('/create', authenticate, validate(createSchema), asyncHandler(async 
  *                       type: object
  *                       allOf:
  *                         - $ref: '#/components/schemas/PaymentPage'
+ *       400:
+ *         $ref: '#/components/responses/ValidationError'
  *       401:
  *         $ref: '#/components/responses/UnauthorizedError'
  *       500:
@@ -177,6 +185,8 @@ router.get('/all', authenticate, validate(paymentListQuerySchema, 'query'), asyn
  *                       properties:
  *                         payment:
  *                           $ref: '#/components/schemas/Payment'
+ *       400:
+ *         $ref: '#/components/responses/ValidationError'
  *       401:
  *         $ref: '#/components/responses/UnauthorizedError'
  *       404:
@@ -388,6 +398,8 @@ router.get('/statistics/overview', authenticate, asyncHandler(async (req, res) =
  *                     data:
  *                       allOf:
  *                         - $ref: '#/components/schemas/PaymentPage'
+ *       400:
+ *         $ref: '#/components/responses/ValidationError'
  *       401:
  *         $ref: '#/components/responses/UnauthorizedError'
  *       500:

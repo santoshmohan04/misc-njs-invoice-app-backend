@@ -47,27 +47,45 @@ markers expire after 30 days; accounting status checks prevent a replay from
 collecting an already completed payment twice.
 
 ## Response Format
-All responses follow a consistent format:
+Routes using the shared response helpers use this envelope (including payment
+and invoice endpoints):
 ```json
 {
-  "success": true|false,
+  "success": true,
   "message": "Response message",
-  "data": { ... } | null,
-  "statusCode": 200
+  "data": {},
+  "statusCode": 200,
+  "meta": {
+    "timestamp": "2026-12-14T00:00:00.000Z",
+    "correlationId": null
+  }
 }
 ```
+Stripe webhook acknowledgements are provider-specific and return
+`{ "success": true, "message": "..." }`; webhook errors return
+`{ "success": false, "message": "..." }` without the shared status or metadata
+fields.
 
 ## Error Handling
-Errors are returned with appropriate HTTP status codes and detailed messages:
+Shared-helper errors include the stable code, HTTP status, and response
+metadata. Validation errors contain an array of message strings:
 ```json
 {
   "success": false,
+  "code": "HTTP_400",
   "message": "Error description",
-  "errors": ["Detailed error messages"],
-  "statusCode": 400
+  "errors": ["Validation message"],
+  "statusCode": 400,
+  "meta": {
+    "timestamp": "2026-12-14T00:00:00.000Z",
+    "correlationId": null
+  }
 }
 ```
-All error responses also include a stable top-level `code` (specific code when available, otherwise `HTTP_<status>`). The `meta.correlationId` value is echoed in the `X-Correlation-ID` response header. Responses identify the contract with `X-API-Version: 1`.
+Business errors may use a specific top-level `code` and an object-valued
+`errors` field. The `meta.correlationId` value is echoed in the
+`X-Correlation-ID` response header. Responses identify the contract with
+`X-API-Version: 1`.
 
 ## Health Check
 ```
@@ -243,7 +261,7 @@ Send `Idempotency-Key: <opaque-operation-key>` with the request. The successful 
 - `GET /payment/status/:status` - Get paginated payments by status
 - `GET /payment/statistics/overview` - Get payment statistics grouped by currency
 - `GET /invoice/:invoiceId/payments` - Get paginated payment history for an owned invoice
-- `GET /invoice/:invoiceId` - Get invoice totals, persisted paid/due values, and its payment records
+- `GET /invoice/:invoiceId` - Get invoice detail, persisted paid/due values, a legacy singular `payment`, and an unpaginated `payments` array
 
 The endpoints also have canonical `/api/...` paths. Payment and invoice
 history require merchant JWT authentication; invoice history first verifies
@@ -253,12 +271,17 @@ support `page`, `limit` (1–200, default 50), legacy `skip` (0–10000),
 and `sortOrder` (`asc` or `desc`). The legacy `sort` form is allowlisted and
 cannot be combined with `sortBy`/`sortOrder`. Responses keep `data.payments`
 and add `{ page, limit, totalItems, totalPages, hasNextPage,
-hasPreviousPage }`.
+hasPreviousPage }`. An empty result has `payments: []`, `totalItems: 0`,
+`totalPages: 0`, and both page flags false. Use the invoice payment history
+endpoint for filterable, paginated history; invoice detail embeds its
+unpaginated `payments` virtual as well as the legacy singular `payment` virtual.
 
 Payment creation requires `Idempotency-Key` (8–128 letters, digits, `.`, `_`,
 `:` or `-`), scoped to the merchant. Reusing the key with the same request
 returns the same payment with 201; a changed request returns 409. A missing or
 invalid key returns 400. Each separate payment needs its own key.
+The optional payment-create `currency` must match the invoice currency. If it
+is omitted, the service uses the invoice currency; there is no USD fallback.
 
 **Client contract changes:** payment-create `amount` is a decimal string, not
 a JSON number. Payment `amount`, `amount_paid`, and `amount_due` are decimal
@@ -266,6 +289,11 @@ strings in responses. New payment amounts are stored as MongoDB Decimal128
 and arithmetic uses integer minor units. Currency precision is enforced; no
 currency conversion is performed. Existing BSON double records are not
 automatically converted or repaired.
+
+The payment-create response and manual status-update response contain a
+payment whose `invoice` is the invoice ID. Payment detail and paginated
+payment-read responses populate `payment.invoice` as an invoice object. Code
+that consumes multiple payment endpoints should accept both forms.
 
 The request uses `invoice`, not `invoiceId`; the backend does not currently
 generate a `paymentLink`. `card` is provider-mediated and must be created as
