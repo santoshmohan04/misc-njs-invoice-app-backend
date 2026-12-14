@@ -27,7 +27,7 @@ describe('Billing Services Unit Tests', () => {
       expect((await PaymentService.create({ invoice: INVOICE_ID, amount: 50 }, MERCHANT_ID, 'qa-key-001')).statusCode).toBe(404);
 
       create.mockRejectedValueOnce(new SettlementError('Invoice not issued', 409, 'INVOICE_NOT_ISSUED'));
-      expect((await PaymentService.create({ invoice: INVOICE_ID, amount: 50, status: 'completed' }, MERCHANT_ID, 'qa-key-001')).statusCode).toBe(409);
+      expect((await PaymentService.create({ invoice: INVOICE_ID, amount: 50, method: 'cash', status: 'completed' }, MERCHANT_ID, 'qa-key-001')).statusCode).toBe(409);
 
       create.mockRejectedValueOnce(new SettlementError('Duplicate key', 409, 'IDEMPOTENCY_KEY_REUSED'));
       expect((await PaymentService.create({ invoice: INVOICE_ID, amount: 50 }, MERCHANT_ID, 'qa-key-001')).statusCode).toBe(409);
@@ -36,15 +36,14 @@ describe('Billing Services Unit Tests', () => {
       expect((await PaymentService.create({ invoice: INVOICE_ID, amount: 50, currency: 'EUR' }, MERCHANT_ID, 'qa-key-001')).statusCode).toBe(400);
 
       create.mockResolvedValueOnce({ _id: PAYMENT_ID, status: 'completed' });
-      jest.spyOn(AuditService, 'log').mockResolvedValueOnce({});
-      const ok = await PaymentService.create({ invoice: INVOICE_ID, amount: 50, status: 'completed' }, MERCHANT_ID, 'qa-key-001');
+      const ok = await PaymentService.create({ invoice: INVOICE_ID, amount: 50, method: 'cash', status: 'completed' }, MERCHANT_ID, 'qa-key-001');
       expect(ok.success).toBe(true);
     });
 
     test('getAll, getById, updateStatus, getStatistics, getByStatus', async () => {
-      jest.spyOn(paymentRepository, 'findByMerchant').mockResolvedValueOnce([{ _id: PAYMENT_ID }]);
+      jest.spyOn(paymentRepository, 'findPageByMerchant').mockResolvedValueOnce({ payments: [{ _id: PAYMENT_ID }], totalItems: 1 });
       expect((await PaymentService.getAll(MERCHANT_ID)).success).toBe(true);
-      jest.spyOn(paymentRepository, 'findByMerchant').mockRejectedValueOnce(new Error('err'));
+      jest.spyOn(paymentRepository, 'findPageByMerchant').mockRejectedValueOnce(new Error('err'));
       expect((await PaymentService.getAll(MERCHANT_ID)).statusCode).toBe(500);
 
       jest.spyOn(paymentRepository, 'findOne').mockResolvedValueOnce(null);
@@ -53,15 +52,14 @@ describe('Billing Services Unit Tests', () => {
       expect((await PaymentService.getById(PAYMENT_ID, MERCHANT_ID)).success).toBe(true);
 
       jest.spyOn(PaymentSettlementService, 'updateStatus').mockResolvedValueOnce({ _id: PAYMENT_ID, status: 'completed' });
-      jest.spyOn(AuditService, 'log').mockResolvedValueOnce({});
       expect((await PaymentService.updateStatus(PAYMENT_ID, 'completed', MERCHANT_ID, 0)).success).toBe(true);
 
       jest.spyOn(paymentRepository, 'getStatistics').mockResolvedValueOnce({ totalPayments: 2 });
       expect((await PaymentService.getStatistics(MERCHANT_ID)).success).toBe(true);
 
-      jest.spyOn(paymentRepository, 'findByStatus').mockResolvedValueOnce([]);
+      jest.spyOn(paymentRepository, 'findPageByStatus').mockResolvedValueOnce({ payments: [], totalItems: 0 });
       expect((await PaymentService.getByStatus('completed', MERCHANT_ID)).success).toBe(true);
-      jest.spyOn(paymentRepository, 'findByStatus').mockRejectedValueOnce(new Error('err'));
+      jest.spyOn(paymentRepository, 'findPageByStatus').mockRejectedValueOnce(new Error('err'));
       expect((await PaymentService.getByStatus('completed', MERCHANT_ID)).statusCode).toBe(500);
     });
 

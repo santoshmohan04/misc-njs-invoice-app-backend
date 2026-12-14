@@ -1,13 +1,13 @@
 # Invoice App Backend
 
-Node.js and Express API for small-business customer, catalog, invoice, and payment workflows. It uses MongoDB/Mongoose, JWT authentication, Nodemailer for invoice email, PDFKit for PDFs, and Stripe for payment processing.
+Node.js and Express API for small-business customer, catalog, invoice, and payment workflows. It uses MongoDB/Mongoose, JWT authentication, Nodemailer for invoice email, PDFKit for PDFs, and Stripe-signed webhook verification.
 
 ## Current source capabilities
 
 - Merchant registration/login, access/refresh sessions, password reset, and email verification.
 - Customer, item, invoice, payment, and reporting routes.
 - Invoice numbers allocated by merchant; server-calculated totals; draft and issued snapshots; create/send idempotency; delivery history; lifecycle status history; paginated invoice search.
-- Stripe PaymentIntent and signed webhook handling.
+- Signed Stripe webhook handling for payment settlement; provider-side payment initiation and payment-link creation are unavailable.
 - Swagger UI at `/api-docs`; health check at `/health`.
 
 These are source capabilities, not a deployment claim. Required data migrations and release checks are listed in [`docs/BACKEND_CHANGE_PLAN.md`](docs/BACKEND_CHANGE_PLAN.md). Known gaps are tracked in [`app_improvements.md`](app_improvements.md). For architecture and configuration details see [`app_context.md`](app_context.md).

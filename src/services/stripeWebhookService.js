@@ -28,15 +28,21 @@ class StripeWebhookService {
 
     Logger.info('stripe.webhook.ignored', { eventType: event.type, eventId: event.id });
 
-    await ProcessedWebhookEvent.create({
-      eventId: event.id,
-      type: event.type,
-      payload: {
-        objectId: event.data?.object?.id,
-      },
-    });
-
-    return { processed: true, duplicate: false };
+    try {
+      await ProcessedWebhookEvent.create({
+        eventId: event.id,
+        type: event.type,
+        payload: {
+          objectId: event.data?.object?.id,
+        },
+      });
+      return { processed: true, duplicate: false };
+    } catch (error) {
+      if (error.code === 11000 && await ProcessedWebhookEvent.exists({ eventId: event.id })) {
+        return { processed: false, duplicate: true };
+      }
+      throw error;
+    }
   }
 
 }

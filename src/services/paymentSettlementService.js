@@ -15,6 +15,9 @@ class SettlementError extends Error {
 }
 
 const conflict = (message, code) => new SettlementError(message, 409, code);
+const MANUAL_PAYMENT_METHODS = new Set(['bank_transfer', 'cash', 'check']);
+const PAYMENT_METHODS = new Set(['card', ...MANUAL_PAYMENT_METHODS]);
+const PAYMENT_STATUSES = new Set(['pending', 'completed', 'failed', 'cancelled']);
 
 function hasExcessPrecision(value, precision) {
   const fraction = String(value).split('.')[1] || '';
@@ -32,7 +35,9 @@ async function transaction(work) {
   }
 }
 
-async function applyStatus(payment, invoice, status, session, fields = {}) {
+async function applyStatus(payment, invoice, status, session, fields = {}, auditContext = {}) {
+  const isNewPayment = payment.isNew;
+  const previousPaymentStatus = payment.status;
   const precision = invoice.currencyPrecision ?? 2;
   const total = toMinorUnits(invoice.total, precision, 'invoice total');
   const amount = toMinorUnits(payment.amount, precision, 'payment amount');
@@ -117,6 +122,24 @@ async function applyStatus(payment, invoice, status, session, fields = {}) {
   if (status !== 'completed') payment.paid_on = null;
   Object.assign(payment, fields);
   await payment.save({ session });
+  if (isNewPayment || previousPaymentStatus !== status) {
+    await AuditLog.create([{
+      actorId: auditContext.actorId || null,
+      action: isNewPayment ? 'payment.created' : 'payment.status_changed',
+      entityType: 'payment',
+      entityId: String(payment._id),
+      metadata: {
+        from: isNewPayment ? null : previousPaymentStatus,
+        to: status,
+        amount: payment.amount.toString(),
+        currency: payment.currency,
+        method: payment.method,
+        origin: auditContext.origin || 'manual',
+        ...(auditContext.reason ? { reason: auditContext.reason } : {}),
+        ...(auditContext.eventId ? { providerEventId: auditContext.eventId } : {}),
+      },
+    }], { session });
+  }
   await Payment.updateMany(
     { invoice: invoice._id, merchant: invoice.merchant, _id: { $ne: payment._id } },
     { $set: { amount_due: payment.amount_due } },
@@ -135,9 +158,18 @@ async function applyStatus(payment, invoice, status, session, fields = {}) {
 
 class PaymentSettlementService {
   static async create(data, merchantId, key) {
+    const method = data.method || 'card';
+    const status = data.status || 'pending';
+    if (!PAYMENT_METHODS.has(method) || !PAYMENT_STATUSES.has(status)) {
+      throw new SettlementError('Invalid payment method or status', 400, 'INVALID_PAYMENT_STATE');
+    }
+    if (method === 'card' && status !== 'pending') {
+      throw conflict('Card payments must remain pending until verified by the provider', 'PROVIDER_STATUS_REQUIRES_VERIFICATION');
+    }
+
     const payload = {
       invoice: String(data.invoice), amount: data.amount, currency: data.currency || null,
-      method: data.method || 'card', status: data.status || 'pending',
+      method, status,
     };
     const requestHash = IdempotencyService.hashRequest(payload);
     const lookup = async () => Payment.findOne({ merchant: merchantId, idempotencyKey: key }).select('+requestHash');
@@ -158,11 +190,15 @@ class PaymentSettlementService {
         }
         const payment = new Payment({
           merchant: merchantId, invoice: invoice._id, amount: data.amount,
-          currency: invoice.currency, method: data.method || 'card', status: 'pending',
+          currency: invoice.currency, method, status: 'pending',
           amount_paid: 0, amount_due: 0, paid_on: null,
+          lastStatusOrigin: method === 'card' ? undefined : 'manual',
           ...(key ? { idempotencyKey: key, requestHash } : {}),
         });
-        return applyStatus(payment, invoice, data.status || 'pending', session);
+        return applyStatus(payment, invoice, status, session, {}, {
+          actorId: merchantId,
+          origin: method === 'card' ? 'merchant' : 'manual',
+        });
       });
     } catch (error) {
       if (key && error.code === 11000) {
@@ -173,7 +209,7 @@ class PaymentSettlementService {
     }
   }
 
-  static async updateStatus(paymentId, status, merchantId, expectedVersion) {
+  static async updateStatus(paymentId, status, merchantId, expectedVersion, reason = '') {
     return transaction(async (session) => {
       const payment = await Payment.findOne({ _id: paymentId, merchant: merchantId }).session(session);
       if (!payment) throw new SettlementError('Payment not found', 404, 'PAYMENT_NOT_FOUND');
@@ -184,12 +220,36 @@ class PaymentSettlementService {
           && payment.lastStatusRequest?.status === status) return payment;
         throw conflict('Payment status version is stale', 'STALE_PAYMENT_STATUS_VERSION');
       }
+      if (!MANUAL_PAYMENT_METHODS.has(payment.method)) {
+        throw conflict('Card payment status can only be changed by a verified provider event', 'PROVIDER_STATUS_REQUIRES_VERIFICATION');
+      }
+      const allowedTransitions = {
+        pending: ['pending', 'completed', 'failed', 'cancelled'],
+        completed: ['completed', 'pending', 'failed', 'cancelled'],
+        failed: ['failed'],
+        cancelled: ['cancelled'],
+      };
+      if (!(allowedTransitions[payment.status] || []).includes(status)) {
+        throw conflict('Payment status transition is not allowed', 'INVALID_PAYMENT_TRANSITION');
+      }
+      if (payment.status === 'completed' && status !== 'completed') {
+        if (payment.lastStatusOrigin !== 'manual') {
+          throw conflict('Provider-settled payments require provider refund or reconciliation', 'PROVIDER_STATUS_REQUIRES_VERIFICATION');
+        }
+        if (!reason || !reason.trim()) {
+          throw new SettlementError('A reason is required to reverse a completed manual payment', 400, 'PAYMENT_REVERSAL_REASON_REQUIRED');
+        }
+      }
       const invoice = await Invoice.findOne({ _id: payment.invoice, merchant: merchantId }).session(session);
       if (!invoice) throw new SettlementError('Invoice not found', 404, 'INVOICE_NOT_FOUND');
       return applyStatus(payment, invoice, status, session, {
         statusVersion: version + 1,
         lastStatusRequest: { expectedVersion, status },
         lastStatusOrigin: 'manual',
+      }, {
+        actorId: merchantId,
+        origin: 'manual',
+        reason,
       });
     });
   }
@@ -205,7 +265,7 @@ class PaymentSettlementService {
           throw new Error('Payment provider event is missing payment metadata');
         }
         const payment = await Payment.findById(paymentId).session(session);
-        if (!payment || !payment.merchant
+        if (!payment || !payment.merchant || payment.method !== 'card'
           || !['pending', 'failed', 'completed'].includes(payment.status)
           || (payment.stripePaymentIntentId && payment.stripePaymentIntentId !== intent.id)) {
           throw new Error('Payment provider event requires manual reconciliation');
@@ -239,13 +299,19 @@ class PaymentSettlementService {
               || (payment.lastWebhookEventType && payment.lastWebhookEventType !== 'payment_intent.payment_failed'))) {
             throw new Error('Payment provider event requires manual reconciliation');
           }
-          await applyStatus(payment, invoice, 'completed', session, fields);
+          await applyStatus(payment, invoice, 'completed', session, fields, {
+            origin: 'provider',
+            eventId: event.id,
+          });
         } else if (payment.status !== 'completed') {
           if (payment.status === 'cancelled' || payment.lastStatusOrigin === 'manual'
             || payment.lastWebhookEventType === 'payment_intent.succeeded') {
             throw new Error('Payment provider event requires manual reconciliation');
           }
-          await applyStatus(payment, invoice, 'failed', session, fields);
+          await applyStatus(payment, invoice, 'failed', session, fields, {
+            origin: 'provider',
+            eventId: event.id,
+          });
         }
         await ProcessedWebhookEvent.create([{
           eventId: event.id, type: event.type, payload: { objectId: intent.id },

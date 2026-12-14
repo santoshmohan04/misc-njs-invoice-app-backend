@@ -29,6 +29,21 @@ describe('unsupported refund events', () => {
     expect(swaggerSpec.components.schemas.PaymentStatusUpdateRequest.required).toContain('expectedVersion');
     expect(swaggerSpec.paths['/api/payment/{id}/process'].post.responses['503']).toBeDefined();
     expect(swaggerSpec.paths['/api/webhooks/stripe'].post.responses['503']).toBeDefined();
+    expect(swaggerSpec.paths['/api/invoice/{invoiceId}/payments'].get).toBeDefined();
+  });
+
+  test('concurrent ignored-event insertion races return a duplicate result', async () => {
+    jest.spyOn(ProcessedWebhookEvent, 'findOne').mockResolvedValue(null);
+    jest.spyOn(ProcessedWebhookEvent, 'create').mockRejectedValue(
+      Object.assign(new Error('duplicate event'), { code: 11000 })
+    );
+    jest.spyOn(ProcessedWebhookEvent, 'exists').mockResolvedValue(true);
+
+    await expect(StripeWebhookService.processEvent({
+      id: 'evt_ignored_duplicate',
+      type: 'customer.updated',
+      data: { object: { id: 'cus_synthetic' } },
+    })).resolves.toEqual({ processed: false, duplicate: true });
   });
 
   test.each(refundTypes)('%s remains unacknowledged on repeated delivery', async (type) => {

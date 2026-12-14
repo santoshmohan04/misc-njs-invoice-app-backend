@@ -360,6 +360,7 @@ const components = {
     PaymentCreateRequest: {
       type: 'object',
       required: ['invoice', 'amount'],
+      description: 'Card payments must be created pending. Manual methods may be recorded with their current status by the authenticated merchant.',
       properties: {
         invoice: { type: 'string', minLength: 24, maxLength: 24, example: '64a1b2c3d4e5f6a7b8c9d0e5' },
         amount: { type: 'string', pattern: '^\\d+(\\.\\d+)?$', maxLength: 32, example: '285.00' },
@@ -375,6 +376,7 @@ const components = {
           enum: ['pending', 'completed', 'failed', 'cancelled'],
           default: 'pending',
           example: 'pending',
+          description: 'Card payments must use pending. Use a manual method for merchant-recorded completion.',
         },
       },
     },
@@ -401,6 +403,7 @@ const components = {
           example: 'completed',
         },
         expectedVersion: { type: 'integer', minimum: 0, example: 0 },
+        reason: { type: 'string', maxLength: 500, description: 'Required when reversing a completed manual payment.' },
       },
     },
     Payment: {
@@ -420,6 +423,18 @@ const components = {
         updatedAt: { type: 'string', format: 'date-time' },
       },
     },
+    PaymentPage: {
+      type: 'object',
+      properties: {
+        payments: { type: 'array', items: { $ref: '#/components/schemas/Payment' } },
+        page: { type: 'integer', minimum: 1 },
+        limit: { type: 'integer', minimum: 1, maximum: 200 },
+        totalItems: { type: 'integer', minimum: 0 },
+        totalPages: { type: 'integer', minimum: 0 },
+        hasNextPage: { type: 'boolean' },
+        hasPreviousPage: { type: 'boolean' },
+      },
+    },
   },
   // Common query-parameter schemas
   parameters: {
@@ -432,14 +447,42 @@ const components = {
     skipParam: {
       in: 'query',
       name: 'skip',
-      schema: { type: 'integer', default: 0, minimum: 0 },
-      description: 'Number of records to skip for pagination',
+      schema: { type: 'integer', default: 0, minimum: 0, maximum: 10000 },
+      description: 'Number of records to skip for pagination (maximum 10000)',
     },
     sortParam: {
       in: 'query',
       name: 'sort',
-      schema: { type: 'string', default: '-createdAt' },
-      description: 'Sort field and direction (prefix with `-` for descending)',
+      schema: {
+        type: 'string',
+        default: '-createdAt',
+        enum: ['createdAt', '-createdAt', 'updatedAt', '-updatedAt', 'amount', '-amount', 'paid_on', '-paid_on', 'status', '-status'],
+      },
+      description: 'Legacy sort syntax. Do not combine with sortBy or sortOrder.',
+    },
+    paymentPageParam: {
+      in: 'query',
+      name: 'page',
+      schema: { type: 'integer', minimum: 1 },
+      description: '1-based page number. Takes precedence over skip.',
+    },
+    paymentStatusParam: {
+      in: 'query',
+      name: 'status',
+      schema: { type: 'string', enum: ['pending', 'completed', 'failed', 'cancelled'] },
+      description: 'Optional payment status filter.',
+    },
+    paymentSortByParam: {
+      in: 'query',
+      name: 'sortBy',
+      schema: { type: 'string', enum: ['createdAt', 'updatedAt', 'amount', 'paid_on', 'status'] },
+      description: 'Sort field. Do not combine with the legacy sort parameter.',
+    },
+    paymentSortOrderParam: {
+      in: 'query',
+      name: 'sortOrder',
+      schema: { type: 'string', enum: ['asc', 'desc'], default: 'desc' },
+      description: 'Sort direction. Do not combine with the legacy sort parameter.',
     },
     mongoIdParam: {
       in: 'path',

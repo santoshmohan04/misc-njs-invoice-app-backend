@@ -42,7 +42,7 @@ integration('standalone MongoDB rejects settlement without partial writes', asyn
     });
     const payment = await Payment.create({
       merchant, invoice: bill._id, status: 'pending', amount: 10,
-      currency: 'USD', amount_paid: 0, amount_due: 20.90,
+      currency: 'USD', method: 'cash', amount_paid: 0, amount_due: 20.90,
     });
     const response = await request(server).put(`/api/payment/${payment._id}/status`)
       .set('Authorization', `Bearer ${token}`).send({ status: 'completed', expectedVersion: 0 });
