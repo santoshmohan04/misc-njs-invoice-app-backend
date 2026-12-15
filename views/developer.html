@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Developer guide for the Invoice App API">
+  <title>Invoice App API · Developer Portal</title>
+  <style>
+    :root{color-scheme:dark;--bg:#0b1220;--panel:#121d30;--line:#24334c;--text:#e8eef8;--muted:#a1b1c9;--accent:#71d7be;--blue:#92b8ff}
+    *{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 15% 0,#152849 0,transparent 45%),var(--bg);color:var(--text);font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}
+    main{width:min(1060px,calc(100% - 36px));margin:64px auto}.eyebrow{color:var(--accent);font-size:.78rem;font-weight:700;letter-spacing:.16em;text-transform:uppercase}
+    h1{font-size:clamp(2.2rem,6vw,4rem);line-height:1.08;margin:.45rem 0 1rem;letter-spacing:-.04em}p{color:var(--muted);max-width:720px}.actions{display:flex;flex-wrap:wrap;gap:12px;margin:28px 0 48px}
+    a{color:var(--blue);text-decoration:none}a:hover{text-decoration:underline}.button{padding:11px 17px;border-radius:10px;border:1px solid var(--line);background:var(--panel);font-weight:650}.button.primary{background:var(--accent);color:#08251f;border-color:var(--accent)}
+    h2{font-size:1.2rem;margin:0 0 16px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px}.card{padding:20px;border:1px solid var(--line);border-radius:14px;background:linear-gradient(145deg,rgba(18,29,48,.96),rgba(14,23,39,.96))}.card h3{margin:0 0 5px;font-size:1.05rem}.prefix{font: .86rem ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--accent)}.card p{margin:10px 0 0;font-size:.93rem}.foot{margin-top:40px;padding-top:20px;border-top:1px solid var(--line);font-size:.9rem}
+  </style>
+</head>
+<body>
+  <main>
+    <div class="eyebrow">Invoice App · REST API</div>
+    <h1>Developer portal</h1>
+    <p>Welcome to the Invoice App backend. Use the interactive API reference to explore request and response schemas, or check the live service status before integrating.</p>
+    <div class="actions">
+      <a class="button primary" href="/api-docs">Open API documentation</a>
+      <a class="button" href="/health">View service health</a>
+    </div>
+    <h2>Available API areas</h2>
+    <section class="grid" aria-label="API route groups">
+      <article class="card"><h3>Authentication &amp; accounts</h3><div class="prefix">/api/user</div><p>Registration, login, token refresh, profile, email verification, and password recovery.</p></article>
+      <article class="card"><h3>Customers</h3><div class="prefix">/api/customer</div><p>Create and manage customer records and billing details.</p></article>
+      <article class="card"><h3>Items</h3><div class="prefix">/api/item</div><p>Maintain the product and service catalogue used on invoices.</p></article>
+      <article class="card"><h3>Invoices</h3><div class="prefix">/api/invoice</div><p>Create, update, deliver, and track customer invoices.</p></article>
+      <article class="card"><h3>Payments</h3><div class="prefix">/api/payment</div><p>Record payments, manage payment status, and process refunds.</p></article>
+      <article class="card"><h3>Reports</h3><div class="prefix">/api/reports</div><p>Review revenue, payment, and customer reporting data.</p></article>
+      <article class="card"><h3>Stripe webhooks</h3><div class="prefix">/api/webhooks</div><p>Receive signed payment events from Stripe.</p></article>
+    </section>
+    <p class="foot">Protected endpoints require a JWT access token. A legacy route structure without the <code>/api</code> prefix is also available. See <a href="/api-docs">Swagger UI</a> for exact operations and authentication details.</p>
+  </main>
+</body>
+</html>

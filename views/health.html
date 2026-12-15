@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="refresh" content="30">
+  <title>Service health · Invoice App API</title>
+  <style>
+    :root{color-scheme:dark;--bg:#0b1220;--panel:#121d30;--line:#24334c;--text:#e8eef8;--muted:#a1b1c9;--accent:#71d7be;--good:#73e0a2}
+    *{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 15% 0,#152849 0,transparent 45%),var(--bg);color:var(--text);font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}
+    main{width:min(920px,calc(100% - 36px));margin:54px auto}.top{display:flex;justify-content:space-between;align-items:center;gap:18px}.eyebrow{color:var(--accent);font-size:.78rem;font-weight:700;letter-spacing:.16em;text-transform:uppercase}h1{font-size:2.5rem;line-height:1.15;margin:.4rem 0 1rem;letter-spacing:-.04em}
+    .status{display:inline-flex;align-items:center;gap:9px;padding:7px 12px;border-radius:999px;background:rgba(115,224,162,.12);color:var(--good);font-weight:700;font-size:.9rem}.dot{width:8px;height:8px;border-radius:50%;background:currentColor;box-shadow:0 0 12px currentColor}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px;margin-top:28px}.card{padding:20px;border:1px solid var(--line);border-radius:14px;background:var(--panel)}.label{color:var(--muted);font-size:.88rem}.value{font-size:1.4rem;font-weight:680;margin-top:6px;overflow-wrap:anywhere}.sub{font-size:.82rem;color:var(--muted);margin-top:4px}.bar{height:6px;background:#25344c;border-radius:9px;margin-top:13px;overflow:hidden}.bar span{display:block;height:100%;background:var(--accent);border-radius:9px}.links{margin-top:30px;display:flex;gap:18px;flex-wrap:wrap}a{color:#92b8ff;text-decoration:none}a:hover{text-decoration:underline}.foot{margin-top:26px;color:var(--muted);font-size:.85rem}
+  </style>
+</head>
+<body>
+  <main>
+    <div class="top"><div><div class="eyebrow">Invoice App · Operations</div><h1>Service health</h1></div><div class="status"><span class="dot"></span>Operational</div></div>
+    <p class="label">Live process and database details. This page refreshes every 30 seconds.</p>
+    <section class="grid" aria-label="Service statistics">
+      <article class="card"><div class="label">Database</div><div class="value"><%= database.status %></div><div class="sub">Mongoose state <%= database.readyState %> · 1 means connected</div></article>
+      <article class="card"><div class="label">Process uptime</div><div class="value"><%= Math.floor(uptimeSeconds / 86400) %>d <%= Math.floor((uptimeSeconds % 86400) / 3600) %>h <%= Math.floor((uptimeSeconds % 3600) / 60) %>m</div><div class="sub"><%= uptimeSeconds.toLocaleString() %> seconds</div></article>
+      <article class="card"><div class="label">Environment</div><div class="value"><%= environment %></div><div class="sub">Application version <%= version %></div></article>
+      <article class="card"><div class="label">Memory in use</div><div class="value"><%= (memory.rss / 1024 / 1024).toFixed(1) %> MB</div><div class="sub">Resident process memory</div><div class="bar"><span style="width:<%= Math.min(100, Math.round(memory.heapUsed / Math.max(memory.heapTotal, 1) * 100)) %>%"></span></div><div class="sub">Heap <%= (memory.heapUsed / 1024 / 1024).toFixed(1) %> / <%= (memory.heapTotal / 1024 / 1024).toFixed(1) %> MB</div></article>
+      <article class="card"><div class="label">Last updated</div><div class="value"><%= new Date(timestamp).toLocaleTimeString() %></div><div class="sub"><%= new Date(timestamp).toLocaleDateString() %></div></article>
+    </section>
+    <nav class="links"><a href="/">Developer portal</a><a href="/api-docs">API documentation</a><a href="/health?format=json">Health JSON</a></nav>
+    <div class="foot">Health page status reflects the process response. Database connectivity is shown separately above.</div>
+  </main>
+</body>
+</html>

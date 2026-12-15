@@ -4,6 +4,8 @@
  */
 
 const express = require('express');
+const path = require('path');
+const mongoose = require('mongoose');
 const router = express.Router();
 
 // Import controllers
@@ -51,14 +53,32 @@ const { apiRateLimiter } = require('../middlewares/rateLimiter');
  *                   type: string
  *                   example: 1.0.0
  */
-router.get('/health', (req, res) => {
-  res.status(200).json({
+const getHealthSnapshot = () => ({
     success: true,
     message: 'Server is healthy',
     timestamp: new Date().toISOString(),
     environment: process.env.NODE_ENV || 'development',
-    version: '1.0.0'
-  });
+    version: require('../../package.json').version,
+    uptimeSeconds: Math.floor(process.uptime()),
+    memory: process.memoryUsage(),
+    database: {
+      status: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
+      readyState: mongoose.connection.readyState,
+    },
+});
+
+router.get('/', (req, res) => {
+  res.sendFile(path.join(__dirname, '../../views/developer.html'));
+});
+
+router.get('/health', (req, res) => {
+  const health = getHealthSnapshot();
+  // Keep the existing machine-readable contract for API clients. Browsers get
+  // a human-readable dashboard with the same live values.
+  if (req.query.format !== 'json' && (req.get('accept') || '').includes('text/html')) {
+    return res.status(200).render(path.join(__dirname, '../../views/health.html'), health);
+  }
+  return res.status(200).json(health);
 });
 
 /**
