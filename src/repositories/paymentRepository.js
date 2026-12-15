@@ -26,6 +26,31 @@ class PaymentRepository extends BaseRepository {
     });
   }
 
+  async findPage(query, options = {}) {
+    const sortFields = ['createdAt', 'updatedAt', 'amount', 'paid_on', 'status'];
+    const sortBy = sortFields.includes(options.sortBy) ? options.sortBy : 'createdAt';
+    const direction = options.sortOrder === 'asc' ? 1 : -1;
+    const sort = { [sortBy]: direction, _id: direction };
+    const limit = Number.isInteger(options.limit) && options.limit > 0
+      ? Math.min(options.limit, 200)
+      : 50;
+    const skip = Number.isInteger(options.skip) && options.skip >= 0
+      ? Math.min(options.skip, 10000)
+      : 0;
+    const [payments, totalItems] = await Promise.all([
+      this.model.find(query).populate('invoice').sort(sort).skip(skip).limit(limit),
+      this.model.countDocuments(query),
+    ]);
+
+    return { payments, totalItems };
+  }
+
+  async findPageByMerchant(merchantId, options = {}) {
+    const query = { merchant: merchantId };
+    if (options.status) query.status = options.status;
+    return this.findPage(query, options);
+  }
+
   /**
    * Find payment by invoice
    * @param {string} invoiceId - Invoice ID
@@ -131,6 +156,16 @@ class PaymentRepository extends BaseRepository {
   async findByStatus(status, merchantId, options = {}) {
     const query = { status, merchant: merchantId };
     return await this.find(query, options);
+  }
+
+  async findPageByStatus(status, merchantId, options = {}) {
+    return this.findPage({ status, merchant: merchantId }, options);
+  }
+
+  async findPageByInvoice(invoiceId, merchantId, options = {}) {
+    const query = { invoice: invoiceId, merchant: merchantId };
+    if (options.status) query.status = options.status;
+    return this.findPage(query, options);
   }
 
   /**

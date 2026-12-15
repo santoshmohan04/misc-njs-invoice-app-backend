@@ -4,12 +4,28 @@
  */
 
 const paymentRepository = require('../repositories/paymentRepository');
+const invoiceRepository = require('../repositories/invoiceRepository');
 const { createSuccessResponse, createErrorResponse } = require('../helpers/responseHelper');
 const Logger = require('../utils/logger');
-const AuditService = require('./auditService');
 const { getCurrencyPrecision, toMinorUnits } = require('../utils/money');
 const { PaymentSettlementService, SettlementError } = require('./paymentSettlementService');
 const { idempotencyKeySchema } = require('../validations/invoiceValidations');
+
+const paginatedPayments = (result, options) => {
+  const limit = Number.isInteger(options.limit) && options.limit > 0 ? Math.min(options.limit, 200) : 50;
+  const skip = Number.isInteger(options.skip) && options.skip >= 0 ? Math.min(options.skip, 10000) : 0;
+  const page = options.page || Math.floor(skip / limit) + 1;
+  const totalPages = Math.ceil(result.totalItems / limit);
+  return {
+    payments: result.payments,
+    page,
+    limit,
+    totalItems: result.totalItems,
+    totalPages,
+    hasNextPage: page < totalPages,
+    hasPreviousPage: page > 1 && result.totalItems > 0,
+  };
+};
 
 const settlementError = (error) => {
   if (error instanceof SettlementError) {
@@ -37,14 +53,6 @@ class PaymentService {
       }
       const payment = await PaymentSettlementService.create(paymentData, merchantId, key);
 
-      await AuditService.log({
-        actorId: merchantId,
-        action: 'payment.create',
-        entityType: 'payment',
-        entityId: payment._id.toString(),
-        metadata: { invoiceId: paymentData.invoice, amount: paymentData.amount },
-      });
-
       Logger.info('Payment created successfully', { paymentId: payment._id, merchantId });
 
       return createSuccessResponse({ payment }, 'Payment created successfully');
@@ -69,11 +77,11 @@ class PaymentService {
     try {
       Logger.info('Get all payments attempt', { merchantId });
 
-      const payments = await paymentRepository.findByMerchant(merchantId, options);
+      const result = await paymentRepository.findPageByMerchant(merchantId, options);
 
-      Logger.info('Payments retrieved successfully', { merchantId, count: payments.length });
+      Logger.info('Payments retrieved successfully', { merchantId, count: result.payments.length });
 
-      return createSuccessResponse({ payments }, 'Payments retrieved successfully');
+      return createSuccessResponse(paginatedPayments(result, options), 'Payments retrieved successfully');
 
     } catch (error) {
       Logger.error('Get all payments failed', { error: error.message, merchantId });
@@ -110,6 +118,21 @@ class PaymentService {
     }
   }
 
+  static async getByInvoice(invoiceId, merchantId, options = {}) {
+    try {
+      const invoice = await invoiceRepository.findByIdAndMerchant(invoiceId, merchantId);
+      if (!invoice) {
+        return createErrorResponse('Invoice not found', 404, { code: 'INVOICE_NOT_FOUND' });
+      }
+
+      const result = await paymentRepository.findPageByInvoice(invoiceId, merchantId, options);
+      return createSuccessResponse(paginatedPayments(result, options), 'Invoice payments retrieved successfully');
+    } catch (error) {
+      Logger.error('Get invoice payments failed', { error: error.message, invoiceId, merchantId });
+      return createErrorResponse('Failed to retrieve invoice payments', 500);
+    }
+  }
+
   /**
    * Update payment status
    * @param {string} paymentId - Payment ID
@@ -117,7 +140,7 @@ class PaymentService {
    * @param {string} merchantId - Merchant ID
    * @returns {Promise<Object>} Update result
    */
-  static async updateStatus(paymentId, status, merchantId, expectedVersion) {
+  static async updateStatus(paymentId, status, merchantId, expectedVersion, reason) {
     try {
       Logger.info('Payment status update attempt', { paymentId, merchantId, status });
 
@@ -130,15 +153,9 @@ class PaymentService {
         return createErrorResponse('A valid expectedVersion is required', 400, { code: 'INVALID_STATUS_VERSION' });
       }
 
-      const updatedPayment = await PaymentSettlementService.updateStatus(paymentId, status, merchantId, expectedVersion);
-
-      await AuditService.log({
-        actorId: merchantId,
-        action: 'payment.update_status',
-        entityType: 'payment',
-        entityId: paymentId,
-        metadata: { status },
-      });
+      const updatedPayment = await PaymentSettlementService.updateStatus(
+        paymentId, status, merchantId, expectedVersion, reason
+      );
 
       Logger.info('Payment status updated successfully', { paymentId, merchantId, status });
 
@@ -237,11 +254,11 @@ class PaymentService {
     try {
       Logger.info('Get payments by status attempt', { merchantId, status });
 
-      const payments = await paymentRepository.findByStatus(status, merchantId, options);
+      const result = await paymentRepository.findPageByStatus(status, merchantId, options);
 
-      Logger.info('Payments by status retrieved', { merchantId, status, count: payments.length });
+      Logger.info('Payments by status retrieved', { merchantId, status, count: result.payments.length });
 
-      return createSuccessResponse({ payments }, 'Payments retrieved successfully');
+      return createSuccessResponse(paginatedPayments(result, options), 'Payments retrieved successfully');
 
     } catch (error) {
       Logger.error('Get payments by status failed', { error: error.message, merchantId, status });

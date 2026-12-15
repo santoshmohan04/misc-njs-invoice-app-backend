@@ -8,6 +8,7 @@ const router = express.Router();
 
 // Services
 const InvoiceService = require('../services/invoiceService');
+const PaymentService = require('../services/paymentService');
 const IdempotencyService = require('../services/idempotencyService');
 
 // Middlewares
@@ -27,6 +28,7 @@ const {
   listQuerySchema,
   statusTransitionSchema,
 } = require('../validations/invoiceValidations');
+const { paymentListQuerySchema } = require('../validations/paymentValidations');
 
 // Response helpers
 const { sendSuccess, sendError } = require('../helpers/responseHelper');
@@ -324,11 +326,57 @@ router.get('/statistics', authenticate, asyncHandler(async (req, res) => {
 
 /**
  * @swagger
+ * /api/invoice/{invoiceId}/payments:
+ *   get:
+ *     tags: [Payments]
+ *     summary: Get payment history for an invoice
+ *     description: Returns paginated payments for an invoice owned by the authenticated merchant.
+ *     security: [{ bearerAuth: [] }]
+ *     parameters:
+ *       - in: path
+ *         name: invoiceId
+ *         required: true
+ *         schema: { type: string, pattern: '^[0-9a-fA-F]{24}$' }
+ *       - $ref: '#/components/parameters/paymentPageParam'
+ *       - $ref: '#/components/parameters/limitParam'
+ *       - $ref: '#/components/parameters/skipParam'
+ *       - $ref: '#/components/parameters/paymentStatusParam'
+ *       - $ref: '#/components/parameters/paymentSortByParam'
+ *       - $ref: '#/components/parameters/paymentSortOrderParam'
+ *     responses:
+ *       200:
+ *         description: Paginated invoice payments retrieved
+ *         content:
+ *           application/json:
+ *             schema:
+ *               allOf:
+ *                 - $ref: '#/components/schemas/SuccessResponse'
+ *                 - type: object
+ *                   properties:
+ *                     data:
+ *                       $ref: '#/components/schemas/PaymentPage'
+ *       400: { $ref: '#/components/responses/ValidationError' }
+ *       401: { $ref: '#/components/responses/UnauthorizedError' }
+ *       404: { description: Invoice not found }
+ */
+router.get(
+  '/:invoiceId/payments',
+  authenticate,
+  validate(invoiceIdSchema, 'params'),
+  validate(paymentListQuerySchema, 'query'),
+  asyncHandler(async (req, res) => {
+    const result = await PaymentService.getByInvoice(req.params.invoiceId, req.user._id, req.query);
+    return sendServiceResponse(res, result);
+  })
+);
+
+/**
+ * @swagger
  * /api/invoice/{invoiceId}:
  *   get:
  *     tags: [Invoices]
  *     summary: Get invoice detail
- *     description: Returns a full tenant-scoped invoice and its stored snapshots.
+ *     description: Returns a full tenant-scoped invoice, including persisted paid/due totals, a legacy singular payment virtual, and the unpaginated payments virtual. Use the invoice payment history endpoint for paginated history.
  *     security: [{ bearerAuth: [] }]
  *     parameters:
  *       - in: path
@@ -336,8 +384,24 @@ router.get('/statistics', authenticate, asyncHandler(async (req, res) => {
  *         required: true
  *         schema: { type: string, pattern: '^[0-9a-fA-F]{24}$' }
  *     responses:
- *       200: { description: Invoice detail }
- *       404: { description: Invoice not found }
+ *       200:
+ *         description: Invoice detail retrieved
+ *         content:
+ *           application/json:
+ *             schema:
+ *               allOf:
+ *                 - $ref: '#/components/schemas/SuccessResponse'
+ *                 - type: object
+ *                   properties:
+ *                     data:
+ *                       type: object
+ *                       properties:
+ *                         invoice:
+ *                           $ref: '#/components/schemas/Invoice'
+ *       400: { $ref: '#/components/responses/ValidationError' }
+ *       401: { $ref: '#/components/responses/UnauthorizedError' }
+ *       404: { $ref: '#/components/responses/NotFoundError' }
+ *       500: { $ref: '#/components/responses/ServerError' }
  */
 router.get('/:invoiceId', authenticate, validate(invoiceIdSchema, 'params'), asyncHandler(async (req, res) => {
   const result = await InvoiceService.getById(req.params.invoiceId, req.user._id);

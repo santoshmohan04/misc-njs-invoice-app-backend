@@ -38,33 +38,54 @@ Stripe `charge.refunded`, `charge.refund.*` and `refund.*` webhooks return 503
 until refund accounting is implemented. No processed marker is inserted;
 operators must reconcile them manually and the sender may retry. Signed
 `payment_intent.succeeded` and `payment_intent.payment_failed` events are
-validated and recorded with the payment transaction. A failure arriving after
-success is safely ignored; success after an earlier provider failure can
-settle the payment. Conflicting events after a manual transition require
-manual reconciliation. Other event types are acknowledged as ignored.
+validated for card-method payments and recorded with the payment transaction.
+Manual payment records cannot be settled by provider events. A failure arriving
+after success is safely ignored; success after an earlier provider failure can
+settle the payment. Conflicting events after a manual transition require manual
+reconciliation. Other event types are acknowledged as ignored. Processed event
+markers expire after 30 days; accounting status checks prevent a replay from
+collecting an already completed payment twice.
 
 ## Response Format
-All responses follow a consistent format:
+Routes using the shared response helpers use this envelope (including payment
+and invoice endpoints):
 ```json
 {
-  "success": true|false,
+  "success": true,
   "message": "Response message",
-  "data": { ... } | null,
-  "statusCode": 200
+  "data": {},
+  "statusCode": 200,
+  "meta": {
+    "timestamp": "2026-12-14T00:00:00.000Z",
+    "correlationId": null
+  }
 }
 ```
+Stripe webhook acknowledgements are provider-specific and return
+`{ "success": true, "message": "..." }`; webhook errors return
+`{ "success": false, "message": "..." }` without the shared status or metadata
+fields.
 
 ## Error Handling
-Errors are returned with appropriate HTTP status codes and detailed messages:
+Shared-helper errors include the stable code, HTTP status, and response
+metadata. Validation errors contain an array of message strings:
 ```json
 {
   "success": false,
+  "code": "HTTP_400",
   "message": "Error description",
-  "errors": ["Detailed error messages"],
-  "statusCode": 400
+  "errors": ["Validation message"],
+  "statusCode": 400,
+  "meta": {
+    "timestamp": "2026-12-14T00:00:00.000Z",
+    "correlationId": null
+  }
 }
 ```
-All error responses also include a stable top-level `code` (specific code when available, otherwise `HTTP_<status>`). The `meta.correlationId` value is echoed in the `X-Correlation-ID` response header. Responses identify the contract with `X-API-Version: 1`.
+Business errors may use a specific top-level `code` and an object-valued
+`errors` field. The `meta.correlationId` value is echoed in the
+`X-Correlation-ID` response header. Responses identify the contract with
+`X-API-Version: 1`.
 
 ## Health Check
 ```
@@ -232,18 +253,35 @@ Create request example:
 Send `Idempotency-Key: <opaque-operation-key>` with the request. The successful response contains canonical `data.invoice.number`, calculated decimal-string totals, currency/precision, and snapshot. Item create/update may set `taxRateBps` as an integer.
 
 ### Payments
-- `POST /payment/create` - Create an independent payment record for an invoice
-- `GET /payment/all` - Get all payments
+- `POST /payment/create` - Create a pending card payment or record a manual payment
+- `GET /payment/all` - Get paginated payments for the authenticated merchant
 - `GET /payment/:id` - Get payment by ID
-- `PUT /payment/:id/status` - Update payment status
+- `PUT /payment/:id/status` - Update a manual payment status
 - `POST /payment/:id/process` - Provider processing is currently unavailable (503 `PROVIDER_PROCESSING_UNAVAILABLE` for an otherwise valid pending payment)
-- `GET /payment/statistics/overview` - Get payment statistics
-- `GET /payment/status/:status` - Get payments by status
+- `GET /payment/status/:status` - Get paginated payments by status
+- `GET /payment/statistics/overview` - Get payment statistics grouped by currency
+- `GET /invoice/:invoiceId/payments` - Get paginated payment history for an owned invoice
+- `GET /invoice/:invoiceId` - Get invoice detail, persisted paid/due values, a legacy singular `payment`, and an unpaginated `payments` array
+
+The endpoints also have canonical `/api/...` paths. Payment and invoice
+history require merchant JWT authentication; invoice history first verifies
+that the invoice belongs to the authenticated merchant. Payment list queries
+support `page`, `limit` (1–200, default 50), legacy `skip` (0–10000),
+`status`, `sortBy` (`createdAt`, `updatedAt`, `amount`, `paid_on`, `status`),
+and `sortOrder` (`asc` or `desc`). The legacy `sort` form is allowlisted and
+cannot be combined with `sortBy`/`sortOrder`. Responses keep `data.payments`
+and add `{ page, limit, totalItems, totalPages, hasNextPage,
+hasPreviousPage }`. An empty result has `payments: []`, `totalItems: 0`,
+`totalPages: 0`, and both page flags false. Use the invoice payment history
+endpoint for filterable, paginated history; invoice detail embeds its
+unpaginated `payments` virtual as well as the legacy singular `payment` virtual.
 
 Payment creation requires `Idempotency-Key` (8–128 letters, digits, `.`, `_`,
 `:` or `-`), scoped to the merchant. Reusing the key with the same request
 returns the same payment with 201; a changed request returns 409. A missing or
 invalid key returns 400. Each separate payment needs its own key.
+The optional payment-create `currency` must match the invoice currency. If it
+is omitted, the service uses the invoice currency; there is no USD fallback.
 
 **Client contract changes:** payment-create `amount` is a decimal string, not
 a JSON number. Payment `amount`, `amount_paid`, and `amount_due` are decimal
@@ -252,13 +290,30 @@ and arithmetic uses integer minor units. Currency precision is enforced; no
 currency conversion is performed. Existing BSON double records are not
 automatically converted or repaired.
 
+The payment-create response and manual status-update response contain a
+payment whose `invoice` is the invoice ID. Payment detail and paginated
+payment-read responses populate `payment.invoice` as an invoice object. Code
+that consumes multiple payment endpoints should accept both forms.
+
+The request uses `invoice`, not `invoiceId`; the backend does not currently
+generate a `paymentLink`. `card` is provider-mediated and must be created as
+`pending`; `status` cannot be set by the client to `completed`, `failed`, or
+`cancelled` for card payments. Only verified provider events can update card
+payment status. Stripe payment initiation and payment-link creation are not
+implemented in this backend, so `/payment/:id/process` remains unavailable.
+Manual methods are `cash`, `bank_transfer`, and `check`; an authenticated
+merchant may record their status. Manual status transitions are versioned,
+and reversing a completed manual payment requires a reason.
+
 Payment amounts must match the invoice currency and its precision. Creating
 or completing a payment that exceeds the then-outstanding balance returns
 409 `PAYMENT_EXCEEDS_BALANCE`. Concurrent pending payment amounts are not
-reservations. Completion collects the payment amount; repeating completion
-without an intervening status change does not collect twice. Updating a
-completed payment to `pending`, `failed`, or `cancelled` reverses its
-accounting. Status updates require `{ "status": "completed", "expectedVersion": 0 }`;
+reservations. Manual completion collects the payment amount; repeating
+completion without an intervening status change does not collect twice.
+Reversing a completed manual payment to `pending`, `failed`, or `cancelled`
+requires `reason` and restores invoice accounting. Card payment status changes
+through this endpoint return 409 `PROVIDER_STATUS_REQUIRES_VERIFICATION`.
+Status updates require `{ "status": "completed", "expectedVersion": 0 }`;
 read `statusVersion` from the payment first. Each accepted transition increments
 the version. An identical retry with the previous version returns 200 only
 while that transition is still the latest; a stale version or a different

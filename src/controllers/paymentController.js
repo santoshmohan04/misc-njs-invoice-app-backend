@@ -15,7 +15,14 @@ const validate = require('../middlewares/validate');
 const asyncHandler = require('../helpers/asyncHandler');
 
 // Validation schemas
-const { createSchema, processSchema, updateStatusSchema } = require('../validations/paymentValidations');
+const {
+  createSchema,
+  processSchema,
+  updateStatusSchema,
+  paymentStatusParamSchema,
+  paymentListQuerySchema,
+  paymentStatusListQuerySchema,
+} = require('../validations/paymentValidations');
 const { idParamSchema } = require('../validations/commonValidations');
 
 // Response helpers
@@ -28,7 +35,7 @@ const { sendSuccess, sendError } = require('../helpers/responseHelper');
  *     tags:
  *       - Payments
  *     summary: Create a payment record
- *     description: Creates an independent payment record. Amount must be a decimal string; provider charging is currently unavailable.
+ *     description: Creates a pending card payment or records a merchant-entered manual payment. Amount must be a decimal string; provider charging is unavailable.
  *     security:
  *       - bearerAuth: []
  *     parameters:
@@ -68,7 +75,13 @@ const { sendSuccess, sendError } = require('../helpers/responseHelper');
  *                         payment:
  *                           $ref: '#/components/schemas/Payment'
  *       400:
- *         $ref: '#/components/responses/ValidationError'
+ *         description: Request validation failed or Idempotency-Key is missing or invalid
+ *         content:
+ *           application/json:
+ *             schema:
+ *               oneOf:
+ *                 - $ref: '#/components/schemas/ValidationErrorResponse'
+ *                 - $ref: '#/components/schemas/ErrorResponse'
  *       401:
  *         $ref: '#/components/responses/UnauthorizedError'
  *       409:
@@ -103,16 +116,20 @@ router.post('/create', authenticate, validate(createSchema), asyncHandler(async 
  *     tags:
  *       - Payments
  *     summary: Get all payments
- *     description: Returns a paginated list of all payment records for the authenticated merchant.
+ *     description: Returns a paginated list of payment records for the authenticated merchant. Supports an optional status filter.
  *     security:
  *       - bearerAuth: []
  *     parameters:
  *       - $ref: '#/components/parameters/limitParam'
  *       - $ref: '#/components/parameters/skipParam'
  *       - $ref: '#/components/parameters/sortParam'
+ *       - $ref: '#/components/parameters/paymentPageParam'
+ *       - $ref: '#/components/parameters/paymentStatusParam'
+ *       - $ref: '#/components/parameters/paymentSortByParam'
+ *       - $ref: '#/components/parameters/paymentSortOrderParam'
  *     responses:
  *       200:
- *         description: Payments retrieved successfully
+ *         description: Paginated payments retrieved successfully
  *         content:
  *           application/json:
  *             schema:
@@ -122,24 +139,17 @@ router.post('/create', authenticate, validate(createSchema), asyncHandler(async 
  *                   properties:
  *                     data:
  *                       type: object
- *                       properties:
- *                         payments:
- *                           type: array
- *                           items:
- *                             $ref: '#/components/schemas/Payment'
+ *                       allOf:
+ *                         - $ref: '#/components/schemas/PaymentPage'
+ *       400:
+ *         $ref: '#/components/responses/ValidationError'
  *       401:
  *         $ref: '#/components/responses/UnauthorizedError'
  *       500:
  *         $ref: '#/components/responses/ServerError'
  */
-router.get('/all', authenticate, asyncHandler(async (req, res) => {
-  const options = {
-    limit: parseInt(req.query.limit) || 50,
-    skip: parseInt(req.query.skip) || 0,
-    sort: req.query.sort || '-createdAt'
-  };
-
-  const result = await PaymentService.getAll(req.user._id, options);
+router.get('/all', authenticate, validate(paymentListQuerySchema, 'query'), asyncHandler(async (req, res) => {
+  const result = await PaymentService.getAll(req.user._id, req.query);
 
   if (!result.success) {
     return sendError(res, result.message, result.statusCode, result.errors);
@@ -175,6 +185,8 @@ router.get('/all', authenticate, asyncHandler(async (req, res) => {
  *                       properties:
  *                         payment:
  *                           $ref: '#/components/schemas/Payment'
+ *       400:
+ *         $ref: '#/components/responses/ValidationError'
  *       401:
  *         $ref: '#/components/responses/UnauthorizedError'
  *       404:
@@ -199,7 +211,7 @@ router.get('/:id', authenticate, validate(idParamSchema, 'params'), asyncHandler
  *     tags:
  *       - Payments
  *     summary: Update payment status
- *     description: Requires the current statusVersion as expectedVersion. Identical retries replay only while that operation remains the latest transition; stale versions return 409.
+ *     description: Requires the current statusVersion as expectedVersion. Manual methods may be completed or reversed by the merchant; card payment status is controlled only by verified provider events. Reversing a completed manual payment requires a reason.
  *     security:
  *       - bearerAuth: []
  *     parameters:
@@ -229,7 +241,7 @@ router.get('/:id', authenticate, validate(idParamSchema, 'params'), asyncHandler
  *                         payment:
  *                           $ref: '#/components/schemas/Payment'
  *       400:
- *         description: Status and expectedVersion are required
+ *         description: Invalid request or a required reversal reason is missing
  *         content:
  *           application/json:
  *             schema:
@@ -246,8 +258,8 @@ router.get('/:id', authenticate, validate(idParamSchema, 'params'), asyncHandler
  *         $ref: '#/components/responses/ServerError'
  */
 router.put('/:id/status', authenticate, validate(idParamSchema, 'params'), validate(updateStatusSchema), asyncHandler(async (req, res) => {
-  const { status, expectedVersion } = req.body;
-  const result = await PaymentService.updateStatus(req.params.id, status, req.user._id, expectedVersion);
+  const { status, expectedVersion, reason } = req.body;
+  const result = await PaymentService.updateStatus(req.params.id, status, req.user._id, expectedVersion, reason);
 
   if (!result.success) {
     return sendError(res, result.message, result.statusCode, result.errors);
@@ -355,7 +367,7 @@ router.get('/statistics/overview', authenticate, asyncHandler(async (req, res) =
  *     tags:
  *       - Payments
  *     summary: Get payments by status
- *     description: Returns all payment records filtered by the given status for the authenticated merchant.
+ *     description: Returns paginated payment records filtered by the given status for the authenticated merchant.
  *     security:
  *       - bearerAuth: []
  *     parameters:
@@ -370,9 +382,12 @@ router.get('/statistics/overview', authenticate, asyncHandler(async (req, res) =
  *       - $ref: '#/components/parameters/limitParam'
  *       - $ref: '#/components/parameters/skipParam'
  *       - $ref: '#/components/parameters/sortParam'
+ *       - $ref: '#/components/parameters/paymentPageParam'
+ *       - $ref: '#/components/parameters/paymentSortByParam'
+ *       - $ref: '#/components/parameters/paymentSortOrderParam'
  *     responses:
  *       200:
- *         description: Payments retrieved successfully
+ *         description: Paginated payments retrieved successfully
  *         content:
  *           application/json:
  *             schema:
@@ -381,28 +396,29 @@ router.get('/statistics/overview', authenticate, asyncHandler(async (req, res) =
  *                 - type: object
  *                   properties:
  *                     data:
- *                       type: array
- *                       items:
- *                         $ref: '#/components/schemas/Payment'
+ *                       allOf:
+ *                         - $ref: '#/components/schemas/PaymentPage'
+ *       400:
+ *         $ref: '#/components/responses/ValidationError'
  *       401:
  *         $ref: '#/components/responses/UnauthorizedError'
  *       500:
  *         $ref: '#/components/responses/ServerError'
  */
-router.get('/status/:status', authenticate, asyncHandler(async (req, res) => {
-  const options = {
-    limit: parseInt(req.query.limit) || 50,
-    skip: parseInt(req.query.skip) || 0,
-    sort: req.query.sort || '-createdAt'
-  };
-
-  const result = await PaymentService.getByStatus(req.params.status, req.user._id, options);
+router.get(
+  '/status/:status',
+  authenticate,
+  validate(paymentStatusParamSchema, 'params'),
+  validate(paymentStatusListQuerySchema, 'query'),
+  asyncHandler(async (req, res) => {
+  const result = await PaymentService.getByStatus(req.params.status, req.user._id, req.query);
 
   if (!result.success) {
     return sendError(res, result.message, result.statusCode, result.errors);
   }
 
   sendSuccess(res, result.data, result.message);
-}));
+  })
+);
 
 module.exports = router;

@@ -65,7 +65,7 @@ integration('webhook settlement integrity on disposable MongoDB', () => {
     await ProcessedWebhookEvent.deleteMany({});
   });
 
-  async function fixture() {
+  async function fixture(method = 'card') {
     const invoice = await Invoice.create({
       number: `INV-${new mongoose.Types.ObjectId()}`, merchant, customer: new mongoose.Types.ObjectId(),
       subtotal: '20.90', discount: '0', tax: '0', total: '20.90', currency: 'USD', currencyPrecision: 2,
@@ -74,7 +74,7 @@ integration('webhook settlement integrity on disposable MongoDB', () => {
     const response = await request(server).post('/api/payment/create')
       .set('Authorization', `Bearer ${token}`)
       .set('Idempotency-Key', `webhook-${new mongoose.Types.ObjectId()}`)
-      .send({ invoice: String(invoice._id), amount: '10', currency: 'USD', method: 'cash' });
+      .send({ invoice: String(invoice._id), amount: '10', currency: 'USD', method });
     expect(response.status).toBe(201);
     const paymentId = response.body.data.payment._id;
     const intent = { id: 'pi_synthetic', currency: 'usd', amount: 1000, amount_received: 1000, metadata: { paymentId } };
@@ -133,9 +133,12 @@ integration('webhook settlement integrity on disposable MongoDB', () => {
     try {
       const failureRequest = webhook.processEvent(failure);
       await read;
-      const completion = await request(server).put(`/api/payment/${paymentId}/status`)
-        .set('Authorization', `Bearer ${token}`).send({ status: 'completed', expectedVersion: 0 });
-      expect(completion.status).toBe(200);
+      await expect(webhook.processEvent({
+        ...failure,
+        id: `evt_success_${paymentId}`,
+        type: 'payment_intent.succeeded',
+        data: { object: { ...failure.data.object, amount_received: failure.data.object.amount } },
+      })).resolves.toMatchObject({ processed: true, duplicate: false });
       releaseRead();
       await failureRequest;
       expect((await Payment.findById(paymentId)).status).toBe('completed');
@@ -169,26 +172,20 @@ integration('webhook settlement integrity on disposable MongoDB', () => {
     expect((await Invoice.findById(invoice._id)).amount_paid.toString()).toBe('10.00');
   });
 
-  test('a delayed completion cannot undo a later cancellation', async () => {
-    const { invoice, paymentId } = await fixture();
-    const status = (value, version) => request(server).put(`/api/payment/${paymentId}/status`)
-      .set('Authorization', `Bearer ${token}`).send({ status: value, expectedVersion: version });
-    expect((await status('completed', 0)).status).toBe(200);
-    expect((await status('completed', 0)).status).toBe(200);
-    expect((await status('cancelled', 1)).status).toBe(200);
-    const stale = await status('completed', 0);
-    expect(stale.status).toBe(409);
-    expect(stale.body.code).toBe('STALE_PAYMENT_STATUS_VERSION');
+  test('the client cannot reverse a provider-settled card payment', async () => {
+    const { invoice, paymentId, success } = await fixture();
+    await webhook.processEvent(success);
+    const response = await request(server).put(`/api/payment/${paymentId}/status`)
+      .set('Authorization', `Bearer ${token}`).send({ status: 'cancelled', expectedVersion: 1 });
+    expect(response.status).toBe(409);
+    expect(response.body.code).toBe('PROVIDER_STATUS_REQUIRES_VERIFICATION');
     const payment = await Payment.findById(paymentId);
-    expect(payment.status).toBe('cancelled');
-    expect(payment.statusVersion).toBe(2);
-    expect((await Invoice.findById(invoice._id)).amount_due.toString()).toBe('20.90');
-    expect((await status('completed', 2)).status).toBe(200);
+    expect(payment.status).toBe('completed');
     expect((await Invoice.findById(invoice._id)).amount_paid.toString()).toBe('10.00');
   });
 
   test('conflicting concurrent status transitions use one version only', async () => {
-    const { invoice, paymentId } = await fixture();
+    const { invoice, paymentId } = await fixture('cash');
     const status = (value) => request(server).put(`/api/payment/${paymentId}/status`)
       .set('Authorization', `Bearer ${token}`).send({ status: value, expectedVersion: 0 });
     const responses = await Promise.all([status('completed'), status('cancelled')]);
@@ -200,15 +197,15 @@ integration('webhook settlement integrity on disposable MongoDB', () => {
   });
 
   test('archived invoice reversal remains archived and appears in outstanding reports', async () => {
-    const { invoice, paymentId } = await fixture();
+    const { invoice, paymentId } = await fixture('cash');
     await Invoice.updateOne({ _id: invoice._id }, { $set: { issued: new Date(Date.now() - 400 * 86400000) } });
-    const status = (value, version) => request(server).put(`/api/payment/${paymentId}/status`)
-      .set('Authorization', `Bearer ${token}`).send({ status: value, expectedVersion: version });
+    const status = (value, version, reason) => request(server).put(`/api/payment/${paymentId}/status`)
+      .set('Authorization', `Bearer ${token}`).send({ status: value, expectedVersion: version, ...(reason ? { reason } : {}) });
     expect((await status('completed', 0)).status).toBe(200);
     const archive = await request(server).patch(`/api/invoice/${invoice._id}/status`)
       .set('Authorization', `Bearer ${token}`).send({ status: 'archived', reason: 'Synthetic test' });
     expect(archive.status).toBe(200);
-    expect((await status('cancelled', 1)).status).toBe(200);
+    expect((await status('cancelled', 1, 'Reverse synthetic test payment')).status).toBe(200);
     const saved = await Invoice.findById(invoice._id);
     expect(saved.status).toBe('archived');
     expect(saved.archivedReversalOutstanding).toBe(true);

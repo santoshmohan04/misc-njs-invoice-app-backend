@@ -11,6 +11,7 @@ const mongoose = require('mongoose');
 const { MongoMemoryReplSet } = require('mongodb-memory-server');
 const request = require('supertest');
 const { toMinorUnits } = require('../src/utils/money');
+const { AuditLog } = require('../models/auditLog');
 
 const integration = process.env.QA_INTERNAL === '1' ? describe : describe.skip;
 
@@ -61,6 +62,11 @@ integration('payment accounting on a disposable replica set', () => {
     versions.clear();
     await Payment.deleteMany({});
     await Invoice.deleteMany({});
+    await AuditLog.deleteMany({});
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
   });
 
   async function invoice(total = '20.90') {
@@ -71,19 +77,23 @@ integration('payment accounting on a disposable replica set', () => {
     });
   }
 
-  async function create(invoiceId, amount, status = 'pending') {
+  async function create(invoiceId, amount, status = 'pending', method = 'cash') {
     const response = await request(server).post('/api/payment/create')
       .set('Authorization', `Bearer ${token}`)
       .set('Idempotency-Key', `qa-${new mongoose.Types.ObjectId()}`)
-      .send({ invoice: String(invoiceId), amount: String(amount), currency: 'USD', method: 'cash', status });
+      .send({ invoice: String(invoiceId), amount: String(amount), currency: 'USD', method, status });
     expect(response.status).toBe(201);
     return response.body.data.payment;
   }
 
-  async function status(paymentId, value) {
+  async function status(paymentId, value, reason) {
     const response = await request(server).put(`/api/payment/${paymentId}/status`)
       .set('Authorization', `Bearer ${token}`)
-      .send({ status: value, expectedVersion: versions.get(paymentId) ?? 0 });
+      .send({
+        status: value,
+        expectedVersion: versions.get(paymentId) ?? 0,
+        ...(reason ? { reason } : {}),
+      });
     if (response.status === 200) versions.set(paymentId, response.body.data.payment.statusVersion);
     return response;
   }
@@ -192,7 +202,7 @@ integration('payment accounting on a disposable replica set', () => {
     expect(await Payment.countDocuments({ invoice: yen._id })).toBe(0);
     const wholeYen = await request(server).post('/api/payment/create')
       .set('Authorization', `Bearer ${token}`).set('Idempotency-Key', 'qa-whole-yen-payment')
-      .send({ invoice: String(yen._id), amount: '1', currency: 'JPY' });
+      .send({ invoice: String(yen._id), amount: '1', currency: 'JPY', method: 'cash' });
     expect(wholeYen.status).toBe(201);
     expect((await status(wholeYen.body.data.payment._id, 'completed')).status).toBe(200);
     expect((await Invoice.findById(yen._id)).amount_due.toString()).toBe('19');
@@ -200,7 +210,7 @@ integration('payment accounting on a disposable replica set', () => {
     await Invoice.updateOne({ _id: dinar._id }, { $set: { currency: 'KWD', currencyPrecision: 3 } });
     const small = await request(server).post('/api/payment/create')
       .set('Authorization', `Bearer ${token}`).set('Idempotency-Key', 'qa-dinar-payment')
-      .send({ invoice: String(dinar._id), amount: '0.001', currency: 'KWD' });
+      .send({ invoice: String(dinar._id), amount: '0.001', currency: 'KWD', method: 'cash' });
     expect(small.status).toBe(201);
     expect((await status(small.body.data.payment._id, 'completed')).status).toBe(200);
     const saved = await Invoice.findById(dinar._id);
@@ -331,6 +341,19 @@ integration('payment accounting on a disposable replica set', () => {
     expect([first.status, replay.status, conflict.status]).toEqual([201, 201, 409]);
     expect(first.body.data.payment._id).toBe(replay.body.data.payment._id);
     expect(await Payment.countDocuments({ invoice: bill._id })).toBe(1);
+    expect(await AuditLog.countDocuments({
+      entityType: 'payment', entityId: first.body.data.payment._id, action: 'payment.created',
+    })).toBe(1);
+  });
+
+  test('a failed transactional settlement audit write rolls back payment completion', async () => {
+    const bill = await invoice();
+    const payment = await create(bill._id, 10);
+    jest.spyOn(AuditLog, 'create').mockRejectedValueOnce(new Error('synthetic audit failure'));
+    const response = await status(payment._id, 'completed');
+    expect(response.status).toBe(503);
+    expect((await Payment.findById(payment._id)).status).toBe('pending');
+    expect(toMinorUnits((await Invoice.findById(bill._id)).amount_paid, 2)).toBe(0n);
   });
 
   test('invoice write failure rolls back the payment status', async () => {
@@ -345,7 +368,7 @@ integration('payment accounting on a disposable replica set', () => {
     expect((await Payment.findById(payment._id)).status).toBe('pending');
     const saved = await Invoice.findById(bill._id);
     expect(saved.status).toBe('issued');
-    expect(saved.amount_paid.toString()).toBe('0.00');
+    expect(toMinorUnits(saved.amount_paid, 2)).toBe(0n);
     expect(saved.amount_due.toString()).toBe('20.90');
   });
 
@@ -455,9 +478,109 @@ integration('payment accounting on a disposable replica set', () => {
     const bill = await invoice();
     const payment = await create(bill._id, 20.90);
     expect((await status(payment._id, 'completed')).status).toBe(200);
-    expect((await status(payment._id, 'cancelled')).status).toBe(200);
+    const missingReason = await status(payment._id, 'cancelled');
+    expect(missingReason.status).toBe(400);
+    expect(missingReason.body.code).toBe('PAYMENT_REVERSAL_REASON_REQUIRED');
+    expect((await status(payment._id, 'cancelled', 'Duplicate manual entry')).status).toBe(200);
     expect((await Invoice.findById(bill._id)).status).toBe('issued');
     expect((await Payment.findById(payment._id)).amount_paid.toString()).toBe('0');
+    const audit = await AuditLog.findOne({ entityType: 'payment', entityId: String(payment._id), action: 'payment.status_changed' });
+    expect(audit.metadata.reason).toBe('Duplicate manual entry');
+    expect(audit.metadata.origin).toBe('manual');
+  });
+
+  test('card payments cannot be completed through the client status endpoint', async () => {
+    const bill = await invoice();
+    const refusedCreate = await request(server).post('/api/payment/create')
+      .set('Authorization', `Bearer ${token}`)
+      .set('Idempotency-Key', 'qa-card-client-complete')
+      .send({ invoice: String(bill._id), amount: '10', method: 'card', status: 'completed' });
+    expect(refusedCreate.status).toBe(400);
+
+    const payment = await create(bill._id, 10, 'pending', 'card');
+    const response = await status(payment._id, 'completed');
+    expect(response.status).toBe(409);
+    expect(response.body.code).toBe('PROVIDER_STATUS_REQUIRES_VERIFICATION');
+    expect((await Payment.findById(payment._id)).status).toBe('pending');
+    expect((await Invoice.findById(bill._id)).amount_paid.toString()).toBe('0.00');
+  });
+
+  test('invoice payment history is tenant-scoped, filtered, sorted and paginated', async () => {
+    const bill = await invoice();
+    const first = await create(bill._id, 5);
+    await create(bill._id, 10);
+    expect((await status(first._id, 'completed')).status).toBe(200);
+
+    const page = await request(server).get(`/api/invoice/${bill._id}/payments?page=1&limit=1&sortBy=amount&sortOrder=asc`)
+      .set('Authorization', `Bearer ${token}`);
+    expect(page.status).toBe(200);
+    expect(page.body.data.payments).toHaveLength(1);
+    expect(page.body.data.payments[0]._id).toBe(String(first._id));
+    expect(page.body.data).toMatchObject({
+      page: 1, limit: 1, totalItems: 2, totalPages: 2, hasNextPage: true, hasPreviousPage: false,
+    });
+
+    const secondPage = await request(server).get(`/api/invoice/${bill._id}/payments?page=2&limit=1&sortBy=amount&sortOrder=asc`)
+      .set('Authorization', `Bearer ${token}`);
+    expect(secondPage.status).toBe(200);
+    expect(secondPage.body.data).toMatchObject({
+      page: 2, limit: 1, totalItems: 2, totalPages: 2, hasNextPage: false, hasPreviousPage: true,
+    });
+
+    const descending = await request(server).get(`/api/invoice/${bill._id}/payments?limit=1&sortBy=amount&sortOrder=desc`)
+      .set('Authorization', `Bearer ${token}`);
+    expect(toMinorUnits(descending.body.data.payments[0].amount, 2)).toBe(1000n);
+
+    const pending = await request(server).get(`/api/invoice/${bill._id}/payments?status=pending`)
+      .set('Authorization', `Bearer ${token}`);
+    expect(pending.status).toBe(200);
+    expect(pending.body.data.payments).toHaveLength(1);
+    expect(pending.body.data.payments[0].status).toBe('pending');
+
+    const emptyBill = await invoice();
+    const empty = await request(server).get(`/api/invoice/${emptyBill._id}/payments`)
+      .set('Authorization', `Bearer ${token}`);
+    expect(empty.status).toBe(200);
+    expect(empty.body.data).toMatchObject({ payments: [], totalItems: 0, totalPages: 0 });
+
+    expect((await request(server).get(`/api/invoice/${bill._id}/payments?limit=201`)
+      .set('Authorization', `Bearer ${token}`)).status).toBe(400);
+    expect((await request(server).get('/api/payment/all?sort=createdAt&sortOrder=asc')
+      .set('Authorization', `Bearer ${token}`)).status).toBe(400);
+    expect((await request(server).get('/api/payment/status/unknown')
+      .set('Authorization', `Bearer ${token}`)).status).toBe(400);
+    expect((await request(server).get('/api/payment/all?limit=201')
+      .set('Authorization', `Bearer ${token}`)).status).toBe(400);
+    const statusPage = await request(server).get('/api/payment/status/pending?page=1&limit=1')
+      .set('Authorization', `Bearer ${token}`);
+    expect(statusPage.status).toBe(200);
+    expect(statusPage.body.data).toHaveProperty('totalItems');
+    expect((await request(server).get('/api/invoice/not-an-id/payments')
+      .set('Authorization', `Bearer ${token}`)).status).toBe(400);
+    expect((await request(server).get(`/api/invoice/${bill._id}/payments`)).status).toBe(401);
+
+    const foreign = await Invoice.create({
+      number: `INV-${new mongoose.Types.ObjectId()}`, merchant: new mongoose.Types.ObjectId(),
+      customer: new mongoose.Types.ObjectId(), subtotal: '20.90', discount: '0', tax: '0', total: '20.90',
+      currency: 'USD', currencyPrecision: 2, issued: new Date(), due: new Date(),
+      status: 'issued', items: [],
+    });
+    expect((await request(server).get(`/api/invoice/${foreign._id}/payments`)
+      .set('Authorization', `Bearer ${token}`)).status).toBe(404);
+  });
+
+  test('a failed transactional payment audit write rolls back record creation', async () => {
+    const bill = await invoice();
+    jest.spyOn(AuditLog, 'create').mockRejectedValueOnce(new Error('synthetic audit failure'));
+    const response = await request(server).post('/api/payment/create')
+      .set('Authorization', `Bearer ${token}`)
+      .set('Idempotency-Key', 'qa-audit-rollback')
+      .send({ invoice: String(bill._id), amount: '10', method: 'cash' });
+    expect(response.status).toBe(503);
+    expect(await Payment.countDocuments({ invoice: bill._id })).toBe(0);
+    const saved = await Invoice.findById(bill._id);
+    expect(toMinorUnits(saved.amount_paid, 2)).toBe(0n);
+    expect(saved.amount_due.toString()).toBe('20.90');
   });
 
   test('refund events are not acknowledged without accounting reconciliation', async () => {
@@ -482,7 +605,7 @@ integration('payment accounting on a disposable replica set', () => {
 
   test('local provider success callback settles once and validates amount', async () => {
     const bill = await invoice();
-    const payment = await create(bill._id, 10);
+    const payment = await create(bill._id, 10, 'pending', 'card');
     const service = require('../src/services/stripeWebhookService');
     const intent = { id: 'pi_synthetic_success', currency: 'usd', amount_received: 1000, metadata: { paymentId: payment._id } };
     const event = { id: 'evt_qa_success', type: 'payment_intent.succeeded', data: { object: intent } };
@@ -493,7 +616,7 @@ integration('payment accounting on a disposable replica set', () => {
     await expect(service.processEvent(bad)).rejects.toThrow('does not match');
     expect((await Invoice.findById(bill._id)).amount_paid.toString()).toBe('10.00');
     const otherBill = await invoice();
-    const other = await create(otherBill._id, 10);
+    const other = await create(otherBill._id, 10, 'pending', 'card');
     const reused = {
       id: 'evt_qa_reused_intent', type: event.type,
       data: { object: { ...intent, metadata: { paymentId: other._id } } },
@@ -501,5 +624,26 @@ integration('payment accounting on a disposable replica set', () => {
     await expect(service.processEvent(reused)).rejects.toMatchObject({ code: 11000 });
     expect((await Payment.findById(other._id)).status).toBe('pending');
     expect((await Invoice.findById(otherBill._id)).amount_paid.toString()).toBe('0.00');
+  });
+
+  test('provider events cannot settle a manual payment', async () => {
+    const bill = await invoice();
+    const payment = await create(bill._id, 10, 'pending', 'cash');
+    const service = require('../src/services/stripeWebhookService');
+    const event = {
+      id: 'evt_manual_payment_synthetic',
+      type: 'payment_intent.succeeded',
+      data: {
+        object: {
+          id: 'pi_manual_payment_synthetic',
+          currency: 'usd',
+          amount_received: 1000,
+          metadata: { paymentId: payment._id },
+        },
+      },
+    };
+    await expect(service.processEvent(event)).rejects.toThrow('manual reconciliation');
+    expect((await Payment.findById(payment._id)).status).toBe('pending');
+    expect((await Invoice.findById(bill._id)).amount_paid.toString()).toBe('0.00');
   });
 });
